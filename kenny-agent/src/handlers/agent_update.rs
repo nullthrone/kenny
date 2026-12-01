@@ -825,12 +825,22 @@ mod tests {
             std::fs::set_permissions(&target, perms).unwrap();
         }
 
-        let mut child = std::process::Command::new(&target)
-            .arg("30")
-            .spawn()
-            .expect("spawn child running target");
+        let mut cmd = std::process::Command::new(&target);
+        cmd.arg("30");
+        // `sleep` may be a multicall binary (uutils coreutils, busybox) that picks the
+        // applet from argv[0]; under the copy's own name it would exit at once.
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            cmd.arg0("sleep");
+        }
+        let mut child = cmd.spawn().expect("spawn child running target");
         // Give the child a moment to appear in the process table.
         std::thread::sleep(std::time::Duration::from_millis(200));
+        assert!(
+            matches!(child.try_wait(), Ok(None)),
+            "child running the copied sleep binary exited early"
+        );
 
         let start = std::time::Instant::now();
         let freed = wait_for_no_process_running(&target, std::time::Duration::from_millis(300));
