@@ -829,17 +829,28 @@ mod tests {
         let target = std::env::temp_dir().join(format!("kenny-wait-test-{}", std::process::id()));
         std::fs::copy(&src, &target).expect("copy test binary");
 
-        let mut child = std::process::Command::new(&target)
-            .args([
-                "--exact",
-                "handlers::agent_update::tests::sleep_helper_child",
-                "--ignored",
-                "--test-threads=1",
-            ])
-            .env(SLEEP_CHILD_ENV, "1")
-            .stdout(std::process::Stdio::null())
-            .spawn()
-            .expect("spawn child running target");
+        let mut cmd = std::process::Command::new(&target);
+        cmd.args([
+            "--exact",
+            "handlers::agent_update::tests::sleep_helper_child",
+            "--ignored",
+            "--test-threads=1",
+        ])
+        .env(SLEEP_CHILD_ENV, "1")
+        .stdout(std::process::Stdio::null());
+        // Another test thread forking while `fs::copy` still held the copy open for
+        // writing leaves that fd in its child until it execs, and exec of a file open
+        // for writing fails with ETXTBSY. The window is brief; retry through it.
+        let mut attempts = 0;
+        let mut child = loop {
+            match cmd.spawn() {
+                Err(e) if e.kind() == std::io::ErrorKind::ExecutableFileBusy && attempts < 50 => {
+                    attempts += 1;
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+                other => break other.expect("spawn child running target"),
+            }
+        };
         // Give the child a moment to appear in the process table.
         std::thread::sleep(std::time::Duration::from_millis(200));
         if let Ok(Some(status)) = child.try_wait() {
