@@ -11,6 +11,7 @@ import time
 from datetime import datetime, timezone
 from functools import partial
 
+import pytest
 from starlette.testclient import TestClient
 
 from kenny_server import fleet_stats
@@ -315,6 +316,19 @@ def test_reliability_categories_aggregate():
     assert "Application Error ×30" in by[("pc1", "App crash / hang")]["detail"]
     # Each cell carries a member for drill-down.
     assert by[("pc1", "Disk & storage")]["members"][0]["agent_id"] == "pc1"
+
+
+@pytest.mark.parametrize("events", [3.7, 5, True, "text", {"a": 1}])
+def test_reliability_categories_ignores_events_that_are_not_a_list(events):
+    """`reliability.events` is a section extra, so an agent can push any JSON
+    value there; one such host must not take the fleet overview down for all."""
+
+    odd = _agent("pc1", {"reliability": {"status": "ok", "summary": "", "events": events}})
+    good = _agent("pc2", {"reliability": {"status": "warn", "summary": "", "events": [
+        {"source": "disk", "event_id": 51, "level": "error", "count": 2,
+         "category": "Disk & storage"}]}})
+    out = fleet_stats.aggregate_overview([odd, good], now=NOW)["reliability_categories"]
+    assert out["agents"] == ["pc2"]
 
 
 def test_reliability_categories_flags_crit_on_serious_severity():

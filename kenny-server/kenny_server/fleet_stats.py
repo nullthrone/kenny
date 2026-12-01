@@ -115,10 +115,9 @@ def _reliability_categories(agents: list[Agent]) -> dict[str, Any]:
     for a in agents:
         aid = a["agent_id"]
         rel = _section(a.get("snapshot"), "reliability")
-        events = rel.get("events") if rel else None
-        for e in events or []:
-            if not isinstance(e, dict):
-                continue
+        # `events` is a section extra (protocol.Section allows any JSON value), so a
+        # buggy or compromised agent can push a number, bool or string there.
+        for e in _dicts(rel.get("events") if rel else None):
             category = str(e.get("category") or e.get("source") or "Other")
             count = int(_num(e.get("count")) or 0)
             if count <= 0:
