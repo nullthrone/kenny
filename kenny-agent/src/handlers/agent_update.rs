@@ -805,32 +805,58 @@ mod tests {
         );
     }
 
+    /// Env var that turns [`sleep_helper_child`] into a long-lived child process.
+    const SLEEP_CHILD_ENV: &str = "KENNY_WAIT_TEST_SLEEP_CHILD";
+
+    /// Not a test: the body [`wait_times_out_while_another_process_runs_target`] runs in
+    /// a child process (a copy of this test binary) to hold the copied image. Without
+    /// the env var it returns at once, so `cargo test -- --ignored` stays fast.
+    #[test]
+    #[ignore = "child-process helper for wait_times_out_while_another_process_runs_target"]
+    fn sleep_helper_child() {
+        if std::env::var_os(SLEEP_CHILD_ENV).is_some() {
+            std::thread::sleep(std::time::Duration::from_secs(30));
+        }
+    }
+
     #[test]
     fn wait_times_out_while_another_process_runs_target() {
         // A live process (other than us) holding the target image must make the wait
-        // block to its deadline and report `false`. Run a child from a private copy of a
-        // long-lived binary so we fully control the path and it isn't our own PID.
-        let src = std::path::Path::new("/bin/sleep");
-        if !src.exists() {
-            return; // No `sleep` on this host; skip rather than fail.
-        }
+        // block to its deadline and report `false`. The child runs a private copy of this
+        // test binary — not a system tool such as /bin/sleep, whose shape (multicall,
+        // wrapper, symlink) varies by distro — so we control the path and the behaviour.
+        let src = std::env::current_exe().expect("current test binary");
         let target = std::env::temp_dir().join(format!("kenny-wait-test-{}", std::process::id()));
-        std::fs::copy(src, &target).expect("copy sleep binary");
-        // Make the copy executable for hosts that don't preserve the mode bit.
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let mut perms = std::fs::metadata(&target).unwrap().permissions();
-            perms.set_mode(0o755);
-            std::fs::set_permissions(&target, perms).unwrap();
-        }
+        std::fs::copy(&src, &target).expect("copy test binary");
 
-        let mut child = std::process::Command::new(&target)
-            .arg("30")
-            .spawn()
-            .expect("spawn child running target");
+        let mut cmd = std::process::Command::new(&target);
+        cmd.args([
+            "--exact",
+            "handlers::agent_update::tests::sleep_helper_child",
+            "--ignored",
+            "--test-threads=1",
+        ])
+        .env(SLEEP_CHILD_ENV, "1")
+        .stdout(std::process::Stdio::null());
+        // Another test thread forking while `fs::copy` still held the copy open for
+        // writing leaves that fd in its child until it execs, and exec of a file open
+        // for writing fails with ETXTBSY. The window is brief; retry through it.
+        let mut attempts = 0;
+        let mut child = loop {
+            match cmd.spawn() {
+                Err(e) if e.kind() == std::io::ErrorKind::ExecutableFileBusy && attempts < 50 => {
+                    attempts += 1;
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+                other => break other.expect("spawn child running target"),
+            }
+        };
         // Give the child a moment to appear in the process table.
         std::thread::sleep(std::time::Duration::from_millis(200));
+        if let Ok(Some(status)) = child.try_wait() {
+            let _ = std::fs::remove_file(&target);
+            panic!("child running the copied test binary exited early: {status}");
+        }
 
         let start = std::time::Instant::now();
         let freed = wait_for_no_process_running(&target, std::time::Duration::from_millis(300));
