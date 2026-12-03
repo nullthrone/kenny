@@ -106,7 +106,9 @@ pub mod core {
         (SMART_DATA_FIELD, "$vendor"),
     ];
 
-    /// Row fields the agent fills after the script ran.
+    /// Row fields the agent fills after the script ran. Only the seam test between
+    /// [`ROW_FIELDS`] and the script's field tables reads this list.
+    #[cfg(test)]
     pub const DERIVED_FIELDS: &[&str] = &["smart_attributes", "nvme", "nvme_error", "paused"];
 
     /// Every key of an emitted row, in the order of the contract's example.
