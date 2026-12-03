@@ -3581,24 +3581,26 @@ class WebFilterStore:
         """Insert (or replace) one custom entry, stamping ``added_at``."""
 
         added_at = datetime.now(timezone.utc).isoformat()
-        await self._conn.execute(
-            "INSERT INTO webfilter_domains "
-            "(agent_id, domain, action, note, added_at, category) "
-            "VALUES (?, ?, ?, ?, ?, ?) "
-            "ON CONFLICT(agent_id, domain) DO UPDATE SET "
-            "action=excluded.action, note=excluded.note, category=excluded.category",
-            (agent_id, domain, action, note, added_at, category),
-        )
-        await self._conn.commit()
+        async with write_lock():
+            await self._conn.execute(
+                "INSERT INTO webfilter_domains "
+                "(agent_id, domain, action, note, added_at, category) "
+                "VALUES (?, ?, ?, ?, ?, ?) "
+                "ON CONFLICT(agent_id, domain) DO UPDATE SET "
+                "action=excluded.action, note=excluded.note, category=excluded.category",
+                (agent_id, domain, action, note, added_at, category),
+            )
+            await self._conn.commit()
 
     async def remove_domain(self, agent_id: str, domain: str) -> bool:
         """Delete one custom entry. Returns True if a row was removed."""
 
-        cur = await self._conn.execute(
-            "DELETE FROM webfilter_domains WHERE agent_id = ? AND domain = ?",
-            (agent_id, domain),
-        )
-        await self._conn.commit()
+        async with write_lock():
+            cur = await self._conn.execute(
+                "DELETE FROM webfilter_domains WHERE agent_id = ? AND domain = ?",
+                (agent_id, domain),
+            )
+            await self._conn.commit()
         return (cur.rowcount or 0) > 0
 
     # -- schedule windows --------------------------------------------------
@@ -3632,49 +3634,52 @@ class WebFilterStore:
     async def add_window(self, window: dict[str, Any]) -> None:
         """Insert (or replace by id) one schedule window."""
 
-        await self._conn.execute(
-            "INSERT INTO webfilter_windows "
-            "(id, agent_id, label, days, start_min, end_min, categories, tz, "
-            "enabled, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
-            "ON CONFLICT(id) DO UPDATE SET "
-            "label=excluded.label, days=excluded.days, start_min=excluded.start_min, "
-            "end_min=excluded.end_min, categories=excluded.categories, "
-            "tz=excluded.tz, enabled=excluded.enabled",
-            (
-                window["id"],
-                window["agent_id"],
-                window["label"],
-                json.dumps(list(window["days"])),
-                int(window["start_min"]),
-                int(window["end_min"]),
-                json.dumps(list(window["categories"])),
-                window["tz"],
-                1 if window["enabled"] else 0,
-                window["created_at"],
-            ),
-        )
-        await self._conn.commit()
+        async with write_lock():
+            await self._conn.execute(
+                "INSERT INTO webfilter_windows "
+                "(id, agent_id, label, days, start_min, end_min, categories, tz, "
+                "enabled, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
+                "ON CONFLICT(id) DO UPDATE SET "
+                "label=excluded.label, days=excluded.days, start_min=excluded.start_min, "
+                "end_min=excluded.end_min, categories=excluded.categories, "
+                "tz=excluded.tz, enabled=excluded.enabled",
+                (
+                    window["id"],
+                    window["agent_id"],
+                    window["label"],
+                    json.dumps(list(window["days"])),
+                    int(window["start_min"]),
+                    int(window["end_min"]),
+                    json.dumps(list(window["categories"])),
+                    window["tz"],
+                    1 if window["enabled"] else 0,
+                    window["created_at"],
+                ),
+            )
+            await self._conn.commit()
 
     async def set_window_enabled(
         self, agent_id: str, window_id: str, enabled: bool
     ) -> bool:
         """Enable/disable one window. Returns True if a row changed."""
 
-        cur = await self._conn.execute(
-            "UPDATE webfilter_windows SET enabled = ? WHERE id = ? AND agent_id = ?",
-            (1 if enabled else 0, window_id, agent_id),
-        )
-        await self._conn.commit()
+        async with write_lock():
+            cur = await self._conn.execute(
+                "UPDATE webfilter_windows SET enabled = ? WHERE id = ? AND agent_id = ?",
+                (1 if enabled else 0, window_id, agent_id),
+            )
+            await self._conn.commit()
         return (cur.rowcount or 0) > 0
 
     async def remove_window(self, agent_id: str, window_id: str) -> bool:
         """Delete one window. Returns True if a row was removed."""
 
-        cur = await self._conn.execute(
-            "DELETE FROM webfilter_windows WHERE id = ? AND agent_id = ?",
-            (window_id, agent_id),
-        )
-        await self._conn.commit()
+        async with write_lock():
+            cur = await self._conn.execute(
+                "DELETE FROM webfilter_windows WHERE id = ? AND agent_id = ?",
+                (window_id, agent_id),
+            )
+            await self._conn.commit()
         return (cur.rowcount or 0) > 0
 
     async def agents_with_windows(self) -> list[str]:

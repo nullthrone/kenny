@@ -329,3 +329,88 @@ async def test_concurrent_writers_across_stores_do_not_raise(tmp_path) -> None:
             await verify.close()
     finally:
         store_mod._BUSY_TIMEOUT_MS = monkeypatch_value
+
+
+async def test_ticket_writers_share_a_connection_with_its_transactions(tmp_path) -> None:
+    """Every write on ``TicketStore``'s connection holds ``write_lock``.
+
+    ``prune`` and ``delete`` open ``BEGIN IMMEDIATE`` on the same connection the
+    single-statement writers use. A writer that ran its DML and ``commit()``
+    outside the lock left an implicit transaction open across the ``await``, so a
+    concurrent ``prune`` failed with "cannot start a transaction within a
+    transaction" (and one writer's commit or rollback could land on the other's
+    half-finished transaction).
+    """
+
+    store = TicketStore(str(tmp_path / "tickets.sqlite"))
+    await store.connect()
+    try:
+        doomed = await store.create(title="doomed", origin="dashboard")
+        for i in range(20):
+            ticket = await store.create(title=f"seed {i}", origin="dashboard")
+            results = await asyncio.wait_for(
+                asyncio.gather(
+                    store.create(title=f"t{i}", origin="dashboard"),
+                    store.prune(),
+                    store.update(ticket.id, summary=f"s{i}"),
+                    store.save_run(ticket.id, turns=i),
+                    store.create_approval(
+                        ticket_id=ticket.id, tool_use_id=f"tu{i}", tool="shell_exec",
+                        tool_class="mutating", args={}, kind="approval", agent_id="pc1",
+                    ),
+                    store.bind_channel(
+                        ticket_id=ticket.id, guild_id="g", channel_id="c", thread_id=f"th{i}"
+                    ),
+                    store.archive_channel(ticket.id),
+                    store.open_pending_request(
+                        discord_user_id="d", user_id=1, guild_id="g", channel_id="c",
+                        content="x", candidates=["pc1"],
+                    ),
+                    store.consume_pending_request(f"missing-{i}"),
+                    store.delete(doomed.id),
+                    return_exceptions=True,
+                ),
+                timeout=10,
+            )
+            errors = [r for r in results if isinstance(r, BaseException)]
+            assert errors == []
+        assert len(await store.list(limit=100)) == 40
+    finally:
+        await store.close()
+
+
+async def test_webfilter_writers_share_a_connection_with_its_transactions(tmp_path) -> None:
+    """Every write on ``WebFilterStore``'s connection holds ``write_lock``:
+    ``upsert_events`` and ``delete_agent`` run ``BEGIN IMMEDIATE`` on the same
+    connection as the operator's domain and schedule-window edits."""
+
+    store = WebFilterStore(db_path=str(tmp_path / "wf.sqlite"))
+    await store.connect()
+    window = {
+        "agent_id": "pc1", "label": "night", "days": [0, 1], "start_min": 0,
+        "end_min": 60, "categories": ["seed"], "tz": "UTC", "enabled": True,
+        "created_at": "2026-08-05T00:00:00Z",
+    }
+    try:
+        for i in range(20):
+            results = await asyncio.wait_for(
+                asyncio.gather(
+                    store.add_domain("pc1", f"d{i}.test", "block"),
+                    store.upsert_events("pc1", [{"domain": f"e{i}.test", "hits": 1}]),
+                    store.remove_domain("pc1", f"d{i - 1}.test"),
+                    store.delete_agent("pc2"),
+                    store.add_window({**window, "id": f"w{i}"}),
+                    store.upsert_events("pc1", [{"domain": f"f{i}.test", "hits": 1}]),
+                    store.set_window_enabled("pc1", f"w{i}", False),
+                    store.delete_agent("pc3"),
+                    store.remove_window("pc1", f"w{i - 1}"),
+                    store.upsert_events("pc1", [{"domain": f"g{i}.test", "hits": 1}]),
+                    return_exceptions=True,
+                ),
+                timeout=10,
+            )
+            errors = [r for r in results if isinstance(r, BaseException)]
+            assert errors == []
+        assert [r["domain"] for r in await store.list_domains("pc1")] == ["d19.test"]
+    finally:
+        await store.close()
