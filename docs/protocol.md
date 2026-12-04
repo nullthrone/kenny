@@ -1,4 +1,4 @@
-# kenny Wire Protocol (v0.23)
+# kenny Wire Protocol (v0.24)
 
 > **Single source of truth.** This document and the JSON files in `docs/fixtures/`
 > define the contract between `kenny-server` (Python) and `kenny-agent` (Rust).
@@ -29,6 +29,12 @@
   bearer `register.token` (symmetric) when `KENNY_ALLOW_TOKEN_AUTH=1`; the signature path
   is selected whenever `register.protocol >= "0.8"` and `register.client_nonce` is present.
   The token path is removed at cutover. See ADR-0022 and ADR-0014.
+- **Hybrid signatures (v0.24):** each signature in the handshake can be a **hybrid** of
+  Ed25519 and ML-DSA-65 (FIPS 204): both halves sign the same transcript and **both must
+  verify**. The algorithm is named on the wire (`sig_alg`, below). An agent advertises
+  hybrid support by sending `register.protocol >= "0.24"`; only then does the server
+  answer with the hybrid form. Ed25519-only peers keep working during the transition
+  (policy below). See ADR-0076.
 
 ## Frame envelope
 
@@ -87,12 +93,38 @@ server closes the socket with a non-1000 code (`4401`).
 }
 ```
 
+Hybrid form (v0.24, `docs/fixtures/challenge_hybrid.json`), sent only to an agent whose
+`register.protocol >= "0.24"`:
+
+```json
+{
+  "type": "challenge",
+  "sig_alg": "ed25519+ml-dsa-65",
+  "server_nonce": "<base64, 32 random bytes>",
+  "server_sig": "<base64 Ed25519 signature over the v2 server transcript>",
+  "server_pq_sig": "<base64 ML-DSA-65 signature (3309 bytes) over the same transcript>",
+  "server_pq_public_key": "<base64 ML-DSA-65 public key (1952 bytes)>"
+}
+```
+
+`sig_alg` names the signature algorithm. Its values are `ed25519` (the legacy form;
+the field is then omitted) and `ed25519+ml-dsa-65` (the hybrid form, with
+`server_pq_sig` and `server_pq_public_key` present). An agent rejects a `sig_alg` it does
+not know.
+
 Sent in reply to a signature-path `register`. `server_sig` is the server's Ed25519
 signature, made with the server-wide private key, over the **transcript** (below). The
 agent verifies `server_sig` against its **pinned** server public key. If verification
 fails — or the frame is not a `challenge` — the agent **aborts the session, sends no
 `auth`, dispatches no `request`, and reconnects**. This is the anti-spoofing guarantee:
 only the holder of the server private key can answer the agent's fresh nonce.
+
+In the hybrid form the agent verifies `server_sig` (Ed25519, against the pinned key) and
+`server_pq_sig` (ML-DSA-65, against `server_pq_public_key`) over the **v2 server
+transcript**, which binds `server_pq_public_key`. If the agent has a pinned server
+ML-DSA-65 key, `server_pq_public_key` must equal it byte for byte; if it has none yet, it
+stores the presented key as its pin after both signatures verify (trust on first use,
+authenticated by the installed Ed25519 pin). See *Signature algorithm policy* below.
 
 ### `auth` (agent → server)
 
@@ -103,11 +135,36 @@ only the holder of the server private key can answer the agent's fresh nonce.
 }
 ```
 
+Hybrid form (v0.24, `docs/fixtures/auth_hybrid.json`), sent only in reply to a hybrid
+`challenge`:
+
+```json
+{
+  "type": "auth",
+  "sig_alg": "ed25519+ml-dsa-65",
+  "agent_sig": "<base64 Ed25519 signature over the v2 agent transcript>",
+  "agent_pq_sig": "<base64 ML-DSA-65 signature over the same transcript>",
+  "agent_pq_public_key": "<base64 ML-DSA-65 public key (1952 bytes)>"
+}
+```
+
+The `auth` form always matches the `challenge` form: an agent answers a legacy
+`challenge` with a legacy `auth` (no new fields — a pre-0.24 server rejects unknown
+fields) and a hybrid `challenge` with a hybrid `auth`. The server rejects a legacy `auth`
+in reply to a hybrid `challenge`.
+
 Sent only after the agent has verified `server_sig`. `agent_sig` is the agent's Ed25519
 signature, made with its per-agent private key, over the same **transcript**. The server
 verifies it against the agent's stored public key; on success it registers the connection
 under `agent_id` and proceeds (pushes `policy`, accepts `request` frames). On failure it
 closes the socket with `4401`.
+
+In the hybrid form the server verifies `agent_sig` (Ed25519, against the agent's enrolled
+key) and `agent_pq_sig` (ML-DSA-65, against `agent_pq_public_key`) over the **v2 agent
+transcript**, which binds `agent_pq_public_key`. If the server has an ML-DSA-65 key on
+record for the agent, `agent_pq_public_key` must equal it; if not, it records the
+presented key after both signatures verify (trust on first use, authenticated by the
+enrolled Ed25519 key).
 
 #### Transcript (signed by both sides)
 
@@ -129,6 +186,56 @@ Ed25519 public keys, private seeds, signatures, and nonces are exchanged as stan
 base64 (with padding). Deterministic golden vectors live in
 `docs/fixtures/vectors/mutual_auth.json`; both implementations verify against them so the
 transcript stays byte-identical across Rust and Python.
+
+#### Hybrid transcripts (v2)
+
+The hybrid form signs a different, version-2 transcript, so a legacy signature can never
+be replayed as half of a hybrid one, and so the transcript names the algorithm and binds
+the ML-DSA-65 public keys:
+
+```
+server_transcript = "kenny-mutual-auth-v2"  (20 ASCII bytes)
+                  || 0x00
+                  || sig_alg                 (ASCII, "ed25519+ml-dsa-65")
+                  || 0x00
+                  || agent_id                (UTF-8 bytes)
+                  || 0x00
+                  || client_nonce            (32 raw bytes)
+                  || 0x00
+                  || server_nonce            (32 raw bytes)
+                  || 0x00
+                  || server_pq_public_key    (1952 raw bytes)
+
+agent_transcript  = server_transcript
+                  || 0x00
+                  || agent_pq_public_key     (1952 raw bytes)
+```
+
+The server signs `server_transcript` with both its Ed25519 and its ML-DSA-65 key; the
+agent signs `agent_transcript` with both of its keys. ML-DSA-65 is FIPS 204 pure ML-DSA
+with an empty context string; public keys and signatures are the raw FIPS 204 encodings,
+base64 like every other value here. Private ML-DSA-65 keys are stored as the 32-byte FIPS
+204 seed (ξ). Golden vectors live in `docs/fixtures/vectors/mutual_auth_hybrid.json`: the
+server ML-DSA-65 signature there is made by the Python server and the agent ML-DSA-65
+signature by the Rust agent, and each side verifies both.
+
+#### Signature algorithm policy
+
+| peer state | server | agent |
+|---|---|---|
+| agent `protocol < "0.24"` | legacy `challenge`; accepted unless `KENNY_REQUIRE_HYBRID_AGENT_AUTH=1` | — |
+| agent `protocol >= "0.24"` | hybrid `challenge`; only a hybrid `auth` is accepted | — |
+| server sends a legacy `challenge` | — | accepted unless `--require-hybrid-auth` / `KENNY_REQUIRE_HYBRID_AUTH=1` |
+| server sends a hybrid `challenge` | — | both halves must verify; ML-DSA-65 key must equal the pin (or becomes the pin) |
+| hybrid ML-DSA-65 key differs from the one on record | rejected (`4401`) | handshake aborted |
+
+During the transition both switches stay off, so a mixed fleet works: a pre-0.24 agent
+against a 0.24 server and a 0.24 agent against a pre-0.24 server both complete the
+legacy handshake. Once every agent and the server run 0.24, the operator turns on
+`KENNY_REQUIRE_HYBRID_AGENT_AUTH` on the server (it also refuses the legacy token path)
+and `KENNY_REQUIRE_HYBRID_AUTH` on the agents; from then on an Ed25519-only signature is
+never accepted. An agent can be given its server ML-DSA-65 pin explicitly
+(`--server-pq-pubkey` / `KENNY_SERVER_PQ_PUBKEY`) instead of learning it on first use.
 
 #### Enrollment (first contact)
 
@@ -1476,11 +1583,18 @@ for fleet aggregation. These thresholds are illustrative of the data-driven rule
 
 ## Versioning
 
-`PROTOCOL_VERSION = "0.23"`. Both implementations expose this constant; from v0.8 the
+`PROTOCOL_VERSION = "0.24"`. Both implementations expose this constant; from v0.8 the
 agent puts it on the wire in `register.protocol` to select the mutual-auth handshake
 (compare versions **numerically per component**, not lexically — `"0.10"` is newer than
 `"0.9"`). Bump on any breaking change to a frame or tool schema.
 
+- `0.24` — hybrid Ed25519 + ML-DSA-65 mutual authentication, additive (ADR-0076). An
+  agent sending `register.protocol >= "0.24"` receives the hybrid `challenge` (new fields
+  `sig_alg`, `server_pq_sig`, `server_pq_public_key`) and answers with the hybrid `auth`
+  (`sig_alg`, `agent_pq_sig`, `agent_pq_public_key`); both sign the new v2 transcripts.
+  `register` does not change shape, so a pre-0.24 server (which rejects unknown
+  `register` fields) still accepts a 0.24 agent through the legacy handshake, and a 0.24
+  server still accepts a pre-0.24 agent the same way. No tool changes.
 - `0.23` — three host tools, additive: `fs_cleanup_scan` (read-only) and `fs_cleanup`
   (mutating) free disk space from a fixed, agent-owned catalog of targets
   (`docs/fixtures/vectors/fs_cleanup_targets.json`), and `service_restart` (mutating)

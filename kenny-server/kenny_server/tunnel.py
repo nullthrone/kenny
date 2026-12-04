@@ -35,7 +35,12 @@ from starlette.websockets import WebSocket, WebSocketDisconnect
 from datetime import datetime, timezone
 
 from .config import Settings
-from .keystore import build_transcript
+from .keystore import (
+    SIG_ALG_HYBRID,
+    build_agent_transcript_v2,
+    build_server_transcript_v2,
+    build_transcript,
+)
 from .policy import PolicyEngine
 from .protocol import (
     Auth,
@@ -123,10 +128,42 @@ def _signature_path(frame: Register) -> bool:
     return _parse_version(frame.protocol) >= (0, 8)
 
 
+#: First ``register.protocol`` that speaks the hybrid Ed25519 + ML-DSA-65 form (ADR-0076).
+HYBRID_MIN_PROTOCOL = (0, 24)
+
+
+def _hybrid_path(frame: Register) -> bool:
+    """True when a signature-path agent advertises the hybrid form (``protocol >= 0.24``)."""
+
+    return _signature_path(frame) and _parse_version(frame.protocol or "") >= HYBRID_MIN_PROTOCOL
+
+
+def _require_hybrid() -> bool:
+    """Whether only the hybrid handshake is accepted (``KENNY_REQUIRE_HYBRID_AGENT_AUTH``)."""
+
+    return os.environ.get("KENNY_REQUIRE_HYBRID_AGENT_AUTH", "0").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+        "on",
+    )
+
+
 def _token_auth_enabled() -> bool:
     """Whether legacy bearer-token auth is still accepted (migration window)."""
 
     return os.environ.get("KENNY_ALLOW_TOKEN_AUTH", "1") not in ("0", "false", "")
+
+
+def _b64_or_none(value: str | None) -> bytes | None:
+    """Decode standard base64, or ``None`` when absent or malformed."""
+
+    if not value:
+        return None
+    try:
+        return base64.b64decode(value, validate=True)
+    except Exception:  # noqa: BLE001 - malformed base64
+        return None
 
 
 class ToolError(Exception):
@@ -469,6 +506,18 @@ class AgentTunnel:
         async def send_fn(payload: dict[str, Any]) -> None:
             await websocket.send_json(payload)
 
+        if _require_hybrid() and not _hybrid_path(frame):
+            # Post-transition policy (ADR-0076): an Ed25519-only signature or the
+            # legacy token is never accepted once hybrid is required.
+            logger.warning(
+                "agent %s did not offer the hybrid handshake (protocol %s) and "
+                "KENNY_REQUIRE_HYBRID_AGENT_AUTH is on; closing 4401",
+                frame.agent_id,
+                frame.protocol,
+            )
+            await websocket.close(code=4401)
+            return None
+
         if _signature_path(frame):
             if not await self._handshake_signed(websocket, frame, send_fn):
                 return None
@@ -545,16 +594,37 @@ class AgentTunnel:
             return False
 
         server_nonce = secrets.token_bytes(32)
-        transcript = build_transcript(frame.agent_id, client_nonce, server_nonce)
-        server_sig = key_store.sign_transcript(transcript)
-        await send_fn(
-            dump_frame(
-                Challenge(
-                    server_nonce=base64.b64encode(server_nonce).decode(),
-                    server_sig=server_sig,
-                )
+        hybrid = _hybrid_path(frame)
+        if hybrid:
+            # Hybrid form (ADR-0076): both halves sign the v2 server transcript,
+            # which binds the algorithm and the server's ML-DSA-65 public key.
+            server_pq_pub = key_store.server_pq_public_key_raw()
+            transcript = build_server_transcript_v2(
+                SIG_ALG_HYBRID, frame.agent_id, client_nonce, server_nonce, server_pq_pub
             )
-        )
+            challenge = Challenge(
+                sig_alg=SIG_ALG_HYBRID,
+                server_nonce=base64.b64encode(server_nonce).decode(),
+                server_sig=key_store.sign_transcript(transcript),
+                server_pq_sig=key_store.sign_transcript_pq(transcript),
+                server_pq_public_key=base64.b64encode(server_pq_pub).decode(),
+            )
+        else:
+            transcript = build_transcript(frame.agent_id, client_nonce, server_nonce)
+            challenge = Challenge(
+                server_nonce=base64.b64encode(server_nonce).decode(),
+                server_sig=key_store.sign_transcript(transcript),
+            )
+            if await key_store.has_pq_key(frame.agent_id):
+                # Accepted during the transition (a binary downgrade, e.g. back to
+                # an older channel), but worth seeing in the log.
+                logger.warning(
+                    "agent %s has an ML-DSA-65 key on record but registered with "
+                    "protocol %s; using the Ed25519-only handshake",
+                    frame.agent_id,
+                    frame.protocol,
+                )
+        await send_fn(dump_frame(challenge))
 
         # A stalled handshake must not pin the socket indefinitely.
         try:
@@ -578,9 +648,29 @@ class AgentTunnel:
             return False
 
         try:
-            await self.registry.authenticate_signature(
-                frame.agent_id, transcript, auth.agent_sig
-            )
+            if hybrid:
+                # The auth form must match the challenge form: a 0.24 agent always
+                # answers a hybrid challenge in kind, so a legacy reply is refused.
+                agent_pq_pub = (
+                    _b64_or_none(auth.agent_pq_public_key)
+                    if auth.sig_alg == SIG_ALG_HYBRID
+                    else None
+                )
+                if agent_pq_pub is None or auth.agent_pq_sig is None:
+                    raise AuthError(f"agent {frame.agent_id!r} sent no hybrid auth")
+                await self.registry.authenticate_hybrid(
+                    frame.agent_id,
+                    build_agent_transcript_v2(transcript, agent_pq_pub),
+                    auth.agent_sig,
+                    auth.agent_pq_sig,
+                    auth.agent_pq_public_key or "",
+                )
+            else:
+                if auth.sig_alg is not None:
+                    raise AuthError(f"agent {frame.agent_id!r} sent a hybrid auth unasked")
+                await self.registry.authenticate_signature(
+                    frame.agent_id, transcript, auth.agent_sig
+                )
         except AuthError:
             logger.warning(
                 "signature auth failed for agent %s; closing 4401", frame.agent_id

@@ -1,4 +1,4 @@
-//! Wire-protocol types mirroring `../docs/protocol.md` (v0.23).
+//! Wire-protocol types mirroring `../docs/protocol.md` (v0.24).
 //!
 //! These serde models are the Rust side of the contract between `kenny-server`
 //! (Python) and `kenny-agent`. They are round-tripped against `../docs/fixtures/`
@@ -14,7 +14,7 @@ use serde_json::{Map, Value};
 ///
 /// From v0.8 this is placed on the wire in `register.protocol` to select the
 /// mutual-auth handshake.
-pub const PROTOCOL_VERSION: &str = "0.23";
+pub const PROTOCOL_VERSION: &str = "0.24";
 
 /// One WebSocket text message. Tagged by the `type` field.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -61,19 +61,43 @@ pub struct Register {
 }
 
 /// `challenge` frame body (server → agent): the server's signed nonce.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+///
+/// `sig_alg` is absent in the legacy Ed25519-only form and `"ed25519+ml-dsa-65"` in the
+/// hybrid form (v0.24, ADR-0076), which also carries `server_pq_sig` and
+/// `server_pq_public_key`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct Challenge {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sig_alg: Option<String>,
     /// 32 random bytes (base64) the agent must bind into its own signature.
     pub server_nonce: String,
     /// Ed25519 signature (base64) over the transcript, made with the server's private key.
     pub server_sig: String,
+    /// Hybrid form: ML-DSA-65 signature (base64) over the same v2 transcript.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server_pq_sig: Option<String>,
+    /// Hybrid form: the server's ML-DSA-65 public key (base64, 1952 bytes).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server_pq_public_key: Option<String>,
 }
 
 /// `auth` frame body (agent → server): the agent's signature over the transcript.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+///
+/// Mirrors [`Challenge`]: the hybrid form adds `sig_alg`, `agent_pq_sig` and
+/// `agent_pq_public_key`. A legacy `challenge` is always answered with the legacy form,
+/// because a pre-0.24 server rejects unknown `auth` fields.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct Auth {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sig_alg: Option<String>,
     /// Ed25519 signature (base64) over the transcript, made with the agent's private key.
     pub agent_sig: String,
+    /// Hybrid form: ML-DSA-65 signature (base64) over the same v2 transcript.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_pq_sig: Option<String>,
+    /// Hybrid form: the agent's ML-DSA-65 public key (base64, 1952 bytes).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_pq_public_key: Option<String>,
 }
 
 /// Metadata describing the registering agent.
@@ -429,6 +453,128 @@ mod tests {
         server_vk
             .verify(&transcript, &server_sig)
             .expect("server signature must verify against the pinned public key");
+    }
+
+    /// Joined seam for the hybrid handshake (ADR-0076) against the Python server: rebuild
+    /// both v2 transcripts, check them against the recorded length + SHA-256, check that
+    /// aws-lc-rs derives the same ML-DSA-65 public keys from the seeds as pyca/cryptography,
+    /// reproduce the deterministic Ed25519 signatures and verify all four signatures.
+    /// `server_pq_sig_b64` was made by the Python server, so a pass means a Python-signed
+    /// hybrid `challenge` verifies here; the Python test `test_mutual_auth_hybrid_vectors_interop`
+    /// verifies the Rust-made `agent_pq_sig_b64`. A fresh agent ML-DSA-65 signature must
+    /// verify under the vector key too.
+    #[test]
+    fn mutual_auth_hybrid_vectors_interop() {
+        use base64::engine::general_purpose::STANDARD;
+        use base64::Engine as _;
+        // pqc-check: ignore PQC-PRIM-004 -- test-only: reproduces the Ed25519 half of the hybrid Ed25519+ML-DSA-65 golden vectors (ADR-0076)
+        use ed25519_dalek::{Signer, SigningKey};
+        use sha2::{Digest, Sha256};
+
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../docs/fixtures/vectors/mutual_auth_hybrid.json");
+        let v: Value = serde_json::from_str(&fs::read_to_string(&path).expect("read vectors"))
+            .expect("parse vectors");
+        let b = |k: &str| STANDARD.decode(v[k].as_str().unwrap()).unwrap();
+        assert_eq!(v["sig_alg"], crate::keys::SIG_ALG_HYBRID);
+
+        let server_pq = crate::keys::AgentPqKey::from_seed(&b("server_pq_seed_b64")).unwrap();
+        let agent_pq = crate::keys::AgentPqKey::from_seed(&b("agent_pq_seed_b64")).unwrap();
+        assert_eq!(
+            server_pq.public_key_raw(),
+            b("server_pq_public_key_b64").as_slice()
+        );
+        assert_eq!(
+            agent_pq.public_key_raw(),
+            b("agent_pq_public_key_b64").as_slice()
+        );
+
+        let server_t = crate::keys::build_server_transcript_v2(
+            v["sig_alg"].as_str().unwrap(),
+            v["agent_id"].as_str().unwrap(),
+            &b("client_nonce_b64"),
+            &b("server_nonce_b64"),
+            server_pq.public_key_raw(),
+        );
+        let agent_t = crate::keys::build_agent_transcript_v2(&server_t, agent_pq.public_key_raw());
+        let hex = |d: &[u8]| d.iter().map(|x| format!("{x:02x}")).collect::<String>();
+        assert_eq!(
+            server_t.len() as u64,
+            v["server_transcript_len"].as_u64().unwrap()
+        );
+        assert_eq!(
+            hex(&Sha256::digest(&server_t)),
+            v["server_transcript_sha256"]
+        );
+        assert_eq!(
+            agent_t.len() as u64,
+            v["agent_transcript_len"].as_u64().unwrap()
+        );
+        assert_eq!(hex(&Sha256::digest(&agent_t)), v["agent_transcript_sha256"]);
+
+        let server_ed = SigningKey::from_bytes(&b("server_seed_b64").try_into().unwrap());
+        let agent_ed = SigningKey::from_bytes(&b("agent_seed_b64").try_into().unwrap());
+        assert_eq!(
+            STANDARD.encode(server_ed.sign(&server_t).to_bytes()),
+            v["server_sig_b64"].as_str().unwrap()
+        );
+        assert_eq!(
+            STANDARD.encode(agent_ed.sign(&agent_t).to_bytes()),
+            v["agent_sig_b64"].as_str().unwrap()
+        );
+        crate::keys::verify_server_sig(
+            &server_ed.verifying_key(),
+            &server_t,
+            v["server_sig_b64"].as_str().unwrap(),
+        )
+        .unwrap();
+        // Python-made (pyca/cryptography) server signature, verified by Rust.
+        crate::keys::verify_pq_sig(
+            server_pq.public_key_raw(),
+            &server_t,
+            v["server_pq_sig_b64"].as_str().unwrap(),
+        )
+        .expect("Python-signed ML-DSA-65 challenge must verify");
+        crate::keys::verify_pq_sig(
+            agent_pq.public_key_raw(),
+            &agent_t,
+            v["agent_pq_sig_b64"].as_str().unwrap(),
+        )
+        .unwrap();
+        let fresh = agent_pq.sign(&agent_t).unwrap();
+        crate::keys::verify_pq_sig(agent_pq.public_key_raw(), &agent_t, &fresh).unwrap();
+        assert!(
+            crate::keys::verify_pq_sig(agent_pq.public_key_raw(), &server_t, &fresh).is_err(),
+            "a signature over the agent transcript must not verify over the server one"
+        );
+
+        // The hybrid fixture frames carry exactly the vector values.
+        let read = |name: &str| -> Frame {
+            let p = Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../docs/fixtures")
+                .join(name);
+            serde_json::from_str(&fs::read_to_string(p).unwrap()).unwrap()
+        };
+        let Frame::Challenge(c) = read("challenge_hybrid.json") else {
+            panic!("challenge_hybrid.json is not a challenge");
+        };
+        assert_eq!(c.sig_alg.as_deref(), Some(crate::keys::SIG_ALG_HYBRID));
+        assert_eq!(c.server_sig, v["server_sig_b64"].as_str().unwrap());
+        assert_eq!(c.server_pq_sig.as_deref(), v["server_pq_sig_b64"].as_str());
+        assert_eq!(
+            c.server_pq_public_key.as_deref(),
+            v["server_pq_public_key_b64"].as_str()
+        );
+        let Frame::Auth(a) = read("auth_hybrid.json") else {
+            panic!("auth_hybrid.json is not an auth");
+        };
+        assert_eq!(a.sig_alg.as_deref(), Some(crate::keys::SIG_ALG_HYBRID));
+        assert_eq!(a.agent_sig, v["agent_sig_b64"].as_str().unwrap());
+        assert_eq!(a.agent_pq_sig.as_deref(), v["agent_pq_sig_b64"].as_str());
+        assert_eq!(
+            a.agent_pq_public_key.as_deref(),
+            v["agent_pq_public_key_b64"].as_str()
+        );
     }
 
     #[test]

@@ -4,6 +4,8 @@ on:
   push:
     branches: ["main"]
   pull_request:
+  # release-please.yml starts CI on the release PR branch (an early signal only).
+  workflow_dispatch: {}
 
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
@@ -186,7 +188,7 @@ jobs:
         env:
           KENNY_E2E: "1"
           KENNY_AGENT_BIN: ${{ github.workspace }}/kenny-agent/target/debug/kenny-agent
-        run: python -m pytest tests/test_integration_e2e.py -q
+        run: python -m pytest tests/test_integration_e2e.py tests/test_integration_hybrid_auth.py -q
 
   e2e-windows:
     name: real agent <-> server (Windows)
@@ -216,4 +218,4 @@ jobs:
         env:
           KENNY_E2E: "1"
           KENNY_AGENT_BIN: ${{ github.workspace }}\kenny-agent\target\debug\kenny-agent.exe
-        run: python -m pytest tests/test_integration_e2e.py -q
+        run: python -m pytest tests/test_integration_e2e.py tests/test_integration_hybrid_auth.py -q

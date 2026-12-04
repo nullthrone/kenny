@@ -309,6 +309,9 @@ mod linux_impl {
                 .ok_or_else(|| anyhow::anyhow!("no agent-id in config file or flags"))?,
             token,
             server_pubkey,
+            // Flag/env only, not persisted in the service config (ADR-0076).
+            server_pq_pubkey: args.run.server_pq_pubkey.clone(),
+            require_hybrid_auth: args.run.require_hybrid_auth,
             enroll_token,
             telemetry_interval_secs: interval.unwrap_or(900),
         })
@@ -763,6 +766,9 @@ mod windows_impl {
                 .ok_or_else(|| anyhow::anyhow!("no agent-id in config file or flags"))?,
             token,
             server_pubkey,
+            // Flag/env only, not persisted in the service config (ADR-0076).
+            server_pq_pubkey: args.run.server_pq_pubkey.clone(),
+            require_hybrid_auth: args.run.require_hybrid_auth,
             enroll_token,
             telemetry_interval_secs: interval.unwrap_or(900),
         })

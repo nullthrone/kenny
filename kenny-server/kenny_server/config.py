@@ -571,6 +571,17 @@ _SPECS: list[SettingSpec] = [
           "Server private key (seed)", lifecycle="env_only", sensitive=True),
     _spec("KENNY_SERVER_PRIVATE_KEY_FILE", ENV_GROUP, "str", "",
           "Server private key file", lifecycle="env_only"),
+    _spec("KENNY_SERVER_PQ_PRIVATE_KEY", ENV_GROUP, "secret", "",
+          "Server ML-DSA-65 private key (seed)", lifecycle="env_only", sensitive=True,
+          help="Base64 32-byte FIPS 204 seed for the hybrid half of the server identity "
+               "(ADR-0076). Generated and stored in the database when unset."),
+    _spec("KENNY_SERVER_PQ_PRIVATE_KEY_FILE", ENV_GROUP, "str", "",
+          "Server ML-DSA-65 private key file", lifecycle="env_only"),
+    _spec("KENNY_REQUIRE_HYBRID_AGENT_AUTH", ENV_GROUP, "bool", "0",
+          "Require hybrid agent auth", lifecycle="env_only",
+          help="Refuse agents that do not complete the hybrid Ed25519 + ML-DSA-65 "
+               "handshake (pre-0.24 agents and the legacy token path). Turn on once the "
+               "whole fleet runs 0.24 (ADR-0076)."),
     _spec("KENNY_KEY_GRACE_SECS", ENV_GROUP, "int", "604800",
           "Rotated key grace (s)", lifecycle="env_only",
           help="Wire-contract knob (deferred to a future ADR)."),

@@ -805,17 +805,33 @@ mod tests {
         );
     }
 
+    /// Env var that turns `wait_test_sleeper_child` into a long-lived child process.
+    const SLEEPER_ENV: &str = "KENNY_WAIT_TEST_SLEEPER";
+    const SLEEPER_TEST: &str = "handlers::agent_update::tests::wait_test_sleeper_child";
+
+    /// Child half of `wait_times_out_while_another_process_runs_target`: sleeps only when
+    /// spawned by it, and is a no-op in a normal test run.
+    #[test]
+    fn wait_test_sleeper_child() {
+        if std::env::var_os(SLEEPER_ENV).is_some() {
+            std::thread::sleep(std::time::Duration::from_secs(30));
+        }
+    }
+
     #[test]
     fn wait_times_out_while_another_process_runs_target() {
         // A live process (other than us) holding the target image must make the wait
-        // block to its deadline and report `false`. Run a child from a private copy of a
-        // long-lived binary so we fully control the path and it isn't our own PID.
-        let src = std::path::Path::new("/bin/sleep");
-        if !src.exists() {
-            return; // No `sleep` on this host; skip rather than fail.
-        }
-        let target = std::env::temp_dir().join(format!("kenny-wait-test-{}", std::process::id()));
-        std::fs::copy(src, &target).expect("copy sleep binary");
+        // block to its deadline and report `false`. The child runs a private copy of this
+        // test binary, so the path is ours and the image is not our own PID. A system
+        // binary such as `sleep` does not work: multicall builds (rust-coreutils, busybox)
+        // refuse to run under a foreign file name.
+        let src = std::env::current_exe().expect("current test binary");
+        let target = std::env::temp_dir().join(format!(
+            "kenny-wait-test-{}{}",
+            std::process::id(),
+            std::env::consts::EXE_SUFFIX
+        ));
+        std::fs::copy(&src, &target).expect("copy test binary");
         // Make the copy executable for hosts that don't preserve the mode bit.
         #[cfg(unix)]
         {
@@ -826,11 +842,18 @@ mod tests {
         }
 
         let mut child = std::process::Command::new(&target)
-            .arg("30")
+            .args([SLEEPER_TEST, "--exact", "--test-threads=1", "--quiet"])
+            .env(SLEEPER_ENV, "1")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
             .spawn()
             .expect("spawn child running target");
         // Give the child a moment to appear in the process table.
         std::thread::sleep(std::time::Duration::from_millis(200));
+        assert!(
+            child.try_wait().expect("poll child").is_none(),
+            "child running the copied test binary exited early"
+        );
 
         let start = std::time::Instant::now();
         let freed = wait_for_no_process_running(&target, std::time::Duration::from_millis(300));

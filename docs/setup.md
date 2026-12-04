@@ -107,11 +107,13 @@ interval at startup.
 | `KENNY_SERVER_VERSION` | server | `0.0.0-dev` | Version string shown on the sidebar's fleet line, in the **About kenny** dialog, and in `/api/about`. |
 | `KENNY_LOG_LEVEL` | server | `INFO` | Root log level. Server logs are also persisted to the event store (ADR-0017). Also editable in Admin → System, where a change applies immediately. |
 
-**Agent authentication & identity** (ADR-0022 mutual Ed25519 auth, token rotation):
+**Agent authentication & identity** (ADR-0022 mutual Ed25519 auth, ADR-0076 hybrid Ed25519 + ML-DSA-65, token rotation):
 
 | Variable | Default | Purpose |
 |----------|---------|---------|
 | `KENNY_SERVER_PRIVATE_KEY` | *generated + logged* | Base64 32-byte Ed25519 seed — the server identity agents pin. If unset the server generates one at startup and logs the public key to pin in installers; set it (or `KENNY_SERVER_PRIVATE_KEY_FILE`) to keep identity stable across restarts. |
+| `KENNY_SERVER_PQ_PRIVATE_KEY` | *generated* | Base64 32-byte ML-DSA-65 seed — the post-quantum half of the server identity (ADR-0076). If unset (and `KENNY_SERVER_PQ_PRIVATE_KEY_FILE` too) the server generates one on first start and stores it in the database; agents pin its public key on their first hybrid handshake. Set it next to `KENNY_SERVER_PRIVATE_KEY` when that one is managed outside the database. |
+| `KENNY_REQUIRE_HYBRID_AGENT_AUTH` | `0` | Accept only the hybrid Ed25519 + ML-DSA-65 agent handshake: refuses agents older than protocol 0.24 and the legacy token path. Turn on once every agent runs 0.24. The agent's counterpart is `KENNY_REQUIRE_HYBRID_AUTH=1` (`--require-hybrid-auth`). |
 | `KENNY_TOKEN_GRACE_SECS` | `604800` | Grace window (7 d) during which a rotated agent token still works; `0` = instant invalidation. |
 | `KENNY_KEY_GRACE_SECS` | `604800` | Grace window for a rotated agent public key. |
 | `KENNY_ALLOW_TOKEN_AUTH` | `1` | Accept the legacy bearer-token agent handshake during migration (disable once all agents are enrolled). |
@@ -358,7 +360,11 @@ kenny-agent.exe run                # foreground (default when no subcommand) —
 ```
 
 `--server-pubkey` pins the server identity and `--enroll-token` is the one-time enrollment secret
-(ADR-0022); a bare legacy `--token` is only accepted during the migration window. `install` writes
+(ADR-0022); a bare legacy `--token` is only accepted during the migration window. From protocol
+0.24 the agent also keeps an ML-DSA-65 key next to its Ed25519 key (generated on first start, also on
+upgraded installs) and pins the server's ML-DSA-65 key on its first hybrid handshake, so the handshake
+signatures are hybrid Ed25519 + ML-DSA-65 (ADR-0076). `--server-pq-pubkey` pins that key explicitly;
+`--require-hybrid-auth` (`KENNY_REQUIRE_HYBRID_AUTH=1`) refuses an Ed25519-only server. `install` writes
 `kenny-agent.config.json` next to the exe and registers an auto-start service with
 restart-on-failure recovery. Updates are pushed from the server (no manual reinstall).
 
@@ -413,15 +419,25 @@ on the host (ADR-0034).
 
 ## Releases (GHCR image + agent binaries)
 
-Tag a version to publish (`.github/workflows/release.yml`):
+Stable releases come from release-please (`.github/workflows/release-please.yml`). It keeps a
+release PR open on `main` that collects the Conventional Commits since the last release into
+`CHANGELOG.md` and proposes the next version (`fix` → patch, `feat` → minor, breaking → major).
+Merging that PR creates the `v*` tag and the GitHub Release, then calls
+`.github/workflows/release.yml` to build, verify and publish the artifacts below. The agent and
+server versions come from the tag at build time, not from the package manifests.
 
-```bash
-git tag v0.2.0 && git push origin v0.2.0
-```
+- The release PR is opened by `GITHUB_TOKEN`, so it starts no checks by itself. Close and reopen
+  it to run the pull-request checks, wait for them to pass, then squash-merge it. If
+  release-please updates the PR afterwards, close and reopen it again.
+- The repository setting *Allow GitHub Actions to create and approve pull requests* must be on,
+  or release-please cannot open the PR.
+- A manually pushed `v*` tag still runs `release.yml` directly.
 
 ```mermaid
 flowchart LR
-  Tag["git tag v*"] --> RW["release.yml"]
+  PR["release PR merged"] --> RP["release-please.yml<br/>(tag + GitHub Release)"]
+  RP --> RW["release.yml"]
+  Tag["manual git tag v*"] --> RW
   RW --> Img["server image →<br/>ghcr.io/&lt;owner&gt;/kenny-server:&lt;tag&gt;"]
   RW --> Exe["kenny-agent.exe<br/>(windows-latest)"]
   RW --> Lnx["kenny-agent musl<br/>(x86_64 + aarch64)"]
@@ -444,15 +460,15 @@ flowchart LR
 
 ### Dev channel (ADR-0048)
 
-Every push to `main` additionally publishes a **prerelease** build (`.github/workflows/release-dev.yml`,
-tag `v<next-patch>-dev.<run_number>`) via the same shared job body
+Every push to `main` except the release PR's merge commit additionally publishes a **prerelease**
+build (`.github/workflows/release-dev.yml`, tag `v<next-patch>-dev.<run_number>`) via the same shared job body
 (`.github/workflows/_release-artifacts.yml`) and the same publish gate (image smoke test, e2e
-against the exact release binary) as a stable tag — nothing about how an artifact is verified
+against the exact release binary) as a stable release — nothing about how an artifact is verified
 differs by channel. Because GitHub Releases marks it `prerelease: true`, the stable resolution
 path (`GET /repos/{repo}/releases/latest`) never sees it, so the dev channel cannot affect stable
 agents or the stable server image. The reverse does not hold: the dev channel serves the
-**highest release by semver across both kinds**, so a stable release cut after the last `main`
-push (say `v2.5.0` after `v2.4.1-dev.88`) is what a dev-channel PC gets until the next dev build
+**highest release by semver across both kinds**, so a stable release cut after the last dev
+build (say `v2.5.0` after `v2.4.1-dev.88`) is what a dev-channel PC gets until the next dev build
 outranks it. A dev-channel PC is never held behind the stable fleet, and it may run a
 stable-built binary, which then reports `channel: stable` while its desired channel stays `dev`.
 The server image also gets a floating `:edge` GHCR tag as a convenience `docker pull` alias;

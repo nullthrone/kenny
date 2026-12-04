@@ -10,6 +10,8 @@ Adding/altering a fixture is a contract change — see `docs/protocol.md` § Ver
 | file                            | frame / payload                                  |
 |---------------------------------|--------------------------------------------------|
 | `register.json`                 | `register` frame                                 |
+| `challenge.json` / `auth.json`  | legacy (Ed25519-only) `challenge` / `auth` frames |
+| `challenge_hybrid.json` / `auth_hybrid.json` | hybrid Ed25519 + ML-DSA-65 `challenge` / `auth` frames (v0.24) |
 | `request_powershell_exec.json`  | `request` frame (`powershell_exec`)              |
 | `response_powershell_exec.json` | successful `response` frame                      |
 | `request_shell_exec.json`       | `request` frame (`shell_exec`)                   |
@@ -70,6 +72,7 @@ execute and must agree on.
 | file                           | what both sides must agree on                     |
 |--------------------------------|---------------------------------------------------|
 | `vectors/mutual_auth.json`     | the byte-exact `register`/`challenge`/`auth` transcript and its Ed25519 signatures |
+| `vectors/mutual_auth_hybrid.json` | the v2 hybrid transcripts (as length + SHA-256), the ML-DSA-65 public keys both libraries derive from the same seeds, and the hybrid signatures; the server ML-DSA-65 signature is Python-made and the agent one Rust-made, and each side verifies both |
 | `vectors/policy_decisions.json`| the guard's verdict (`allow` / `blocked`) for a tool call under a given deny + shell policy |
 | `vectors/hardware_event_query.json` | the closed set of Windows event providers/ids/levels and Linux kernel-message matchers the agent queries for `hardware_errors`; the agent's constant and the server's attribution tables must both equal it |
 | `vectors/fs_cleanup_targets.json` | the agent's fixed `fs_cleanup`/`fs_cleanup_scan` target catalog per OS, in catalog order, with each target's `min_age_days`; the agent's constant and the server's target validation must both equal it |

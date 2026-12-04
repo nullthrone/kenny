@@ -18,16 +18,36 @@
 //! identity. The lockdown is re-asserted on every start (see [`AgentKey::load_or_generate`]),
 //! so the restart after a server-triggered self-update (ADR-0013) — which reuses the
 //! persisted seed — also repairs a key written by an older agent that lacked it.
+//!
+//! Hybrid signatures (v0.24, ADR-0076): next to the Ed25519 seed the agent keeps an
+//! ML-DSA-65 (FIPS 204) 32-byte seed in `kenny-agent.mldsa65.key`, generated on the first
+//! start of a v0.24 agent (an existing Ed25519 key is never touched), locked down the same
+//! way. The server's ML-DSA-65 public key is pinned in `kenny-agent.server-mldsa65.pub`
+//! (or given explicitly with `--server-pq-pubkey`). ML-DSA-65 comes from aws-lc-rs.
 
 use std::path::PathBuf;
 
 use anyhow::{Context, Result};
+use aws_lc_rs::signature::{
+    KeyPair as _, PqdsaKeyPair, UnparsedPublicKey, ML_DSA_65, ML_DSA_65_SIGNING,
+};
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine as _;
 use ed25519_dalek::{Signer, SigningKey, VerifyingKey};
 
 /// Domain-separation label prefixed to the transcript (20 ASCII bytes). See protocol.md.
 const TRANSCRIPT_LABEL: &[u8] = b"kenny-mutual-auth-v1";
+
+/// Label of the v2 transcripts signed in the hybrid form (ADR-0076).
+const TRANSCRIPT_LABEL_V2: &[u8] = b"kenny-mutual-auth-v2";
+
+/// `sig_alg` of the hybrid Ed25519 + ML-DSA-65 form. The legacy form omits `sig_alg`.
+pub const SIG_ALG_HYBRID: &str = "ed25519+ml-dsa-65";
+
+/// Raw FIPS 204 sizes for ML-DSA-65.
+pub const MLDSA65_PUBLIC_KEY_LEN: usize = 1952;
+pub const MLDSA65_SIGNATURE_LEN: usize = 3309;
+const MLDSA65_SEED_LEN: usize = 32;
 
 /// File name of the persisted raw 32-byte agent private seed.
 pub const KEY_FILE: &str = "kenny-agent.key";
@@ -169,6 +189,191 @@ pub fn build_transcript(
     t.push(0x00);
     t.extend_from_slice(server_nonce_raw);
     t
+}
+
+/// Build the v2 transcript the server signs in a hybrid `challenge` (see protocol.md):
+///
+/// ```text
+/// label_v2 || 0x00 || sig_alg || 0x00 || agent_id || 0x00 || client_nonce || 0x00
+///          || server_nonce || 0x00 || server_pq_public_key
+/// ```
+pub fn build_server_transcript_v2(
+    sig_alg: &str,
+    agent_id: &str,
+    client_nonce_raw: &[u8],
+    server_nonce_raw: &[u8],
+    server_pq_public_key_raw: &[u8],
+) -> Vec<u8> {
+    let mut t = Vec::with_capacity(
+        TRANSCRIPT_LABEL_V2.len()
+            + sig_alg.len()
+            + agent_id.len()
+            + client_nonce_raw.len()
+            + server_nonce_raw.len()
+            + server_pq_public_key_raw.len()
+            + 5,
+    );
+    t.extend_from_slice(TRANSCRIPT_LABEL_V2);
+    t.push(0x00);
+    t.extend_from_slice(sig_alg.as_bytes());
+    t.push(0x00);
+    t.extend_from_slice(agent_id.as_bytes());
+    t.push(0x00);
+    t.extend_from_slice(client_nonce_raw);
+    t.push(0x00);
+    t.extend_from_slice(server_nonce_raw);
+    t.push(0x00);
+    t.extend_from_slice(server_pq_public_key_raw);
+    t
+}
+
+/// Build the v2 transcript the agent signs in a hybrid `auth`:
+/// `server_transcript || 0x00 || agent_pq_public_key`.
+pub fn build_agent_transcript_v2(
+    server_transcript: &[u8],
+    agent_pq_public_key_raw: &[u8],
+) -> Vec<u8> {
+    let mut t = Vec::with_capacity(server_transcript.len() + 1 + agent_pq_public_key_raw.len());
+    t.extend_from_slice(server_transcript);
+    t.push(0x00);
+    t.extend_from_slice(agent_pq_public_key_raw);
+    t
+}
+
+/// Path of the persisted raw 32-byte ML-DSA-65 seed: a sibling of the Ed25519 key file.
+pub fn pq_key_path() -> PathBuf {
+    key_path().with_extension("mldsa65.key")
+}
+
+/// Path of the learned server ML-DSA-65 pin (base64): a sibling of the Ed25519 key file.
+pub fn server_pq_pin_path() -> PathBuf {
+    key_path().with_extension("server-mldsa65.pub")
+}
+
+/// The agent's ML-DSA-65 signing key (the post-quantum half of its hybrid identity).
+pub struct AgentPqKey {
+    key: PqdsaKeyPair,
+}
+
+impl AgentPqKey {
+    /// Load the persisted ML-DSA-65 seed, or generate and persist one on first start.
+    ///
+    /// This is the migration path for an installation that already has an Ed25519 key:
+    /// that key is left alone and only the ML-DSA-65 seed is created. Same failure rules
+    /// and lockdown as [`AgentKey::load_or_generate`]: a corrupt seed is an error, never
+    /// silently replaced (the server records the public key on first use).
+    pub fn load_or_generate() -> Result<Self> {
+        let path = pq_key_path();
+        if path.exists() {
+            let seed = std::fs::read(&path)
+                .with_context(|| format!("reading agent ML-DSA-65 key {}", path.display()))?;
+            if seed.len() != MLDSA65_SEED_LEN {
+                anyhow::bail!(
+                    "agent ML-DSA-65 key {} is {} bytes; expected a raw 32-byte seed",
+                    path.display(),
+                    seed.len()
+                );
+            }
+            #[cfg(windows)]
+            lock_down_key_file(&path);
+            return Self::from_seed(&seed);
+        }
+
+        use getrandom::SysRng;
+        use rand_core::{Rng as _, UnwrapErr};
+        let mut seed = [0u8; MLDSA65_SEED_LEN];
+        UnwrapErr(SysRng).fill_bytes(&mut seed);
+        let key = Self::from_seed(&seed)?;
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)
+                .with_context(|| format!("creating key dir {}", parent.display()))?;
+        }
+        write_locked_down(&path, &seed)
+            .with_context(|| format!("writing agent ML-DSA-65 key {}", path.display()))?;
+        #[cfg(windows)]
+        lock_down_key_file(&path);
+        tracing::info!(path = %path.display(), "generated the agent ML-DSA-65 key (hybrid auth)");
+        Ok(key)
+    }
+
+    /// Derive the key pair from a 32-byte FIPS 204 seed.
+    pub fn from_seed(seed: &[u8]) -> Result<Self> {
+        let key = PqdsaKeyPair::from_seed(&ML_DSA_65_SIGNING, seed)
+            .map_err(|e| anyhow::anyhow!("invalid ML-DSA-65 seed: {e}"))?;
+        Ok(Self { key })
+    }
+
+    /// The raw ML-DSA-65 public key (1952 bytes).
+    pub fn public_key_raw(&self) -> &[u8] {
+        self.key.public_key().as_ref()
+    }
+
+    /// Sign `transcript` with ML-DSA-65 (empty context) and return the base64 signature.
+    pub fn sign(&self, transcript: &[u8]) -> Result<String> {
+        let mut sig = vec![0u8; MLDSA65_SIGNATURE_LEN];
+        let n = self
+            .key
+            .sign(transcript, &mut sig)
+            .map_err(|_| anyhow::anyhow!("ML-DSA-65 signing failed"))?;
+        sig.truncate(n);
+        Ok(STANDARD.encode(sig))
+    }
+}
+
+/// Decode a base64 ML-DSA-65 public key and check its length.
+pub fn parse_pq_pubkey(b64: &str) -> Result<Vec<u8>> {
+    let raw = STANDARD
+        .decode(b64.trim())
+        .context("ML-DSA-65 public key is not valid base64")?;
+    if raw.len() != MLDSA65_PUBLIC_KEY_LEN {
+        anyhow::bail!(
+            "ML-DSA-65 public key must decode to {MLDSA65_PUBLIC_KEY_LEN} bytes, got {}",
+            raw.len()
+        );
+    }
+    Ok(raw)
+}
+
+/// Verify a base64 ML-DSA-65 `sig_b64` over `transcript` under the raw public key.
+pub fn verify_pq_sig(public_key_raw: &[u8], transcript: &[u8], sig_b64: &str) -> Result<()> {
+    let sig = STANDARD
+        .decode(sig_b64.trim())
+        .context("ML-DSA-65 signature is not valid base64")?;
+    UnparsedPublicKey::new(&ML_DSA_65, public_key_raw)
+        .verify(transcript, &sig)
+        .map_err(|_| anyhow::anyhow!("ML-DSA-65 signature failed verification"))
+}
+
+/// The server ML-DSA-65 pin: the explicit `--server-pq-pubkey` if given, else the key
+/// learned on the first hybrid handshake (`None` when neither exists yet).
+pub fn load_server_pq_pin(explicit_b64: Option<&str>) -> Result<Option<Vec<u8>>> {
+    if let Some(b64) = explicit_b64 {
+        return parse_pq_pubkey(b64).map(Some);
+    }
+    let path = server_pq_pin_path();
+    if !path.exists() {
+        return Ok(None);
+    }
+    let text = std::fs::read_to_string(&path)
+        .with_context(|| format!("reading server ML-DSA-65 pin {}", path.display()))?;
+    parse_pq_pubkey(&text)
+        .with_context(|| format!("server ML-DSA-65 pin {} is corrupt", path.display()))
+        .map(Some)
+}
+
+/// Persist a server ML-DSA-65 key learned on first use as the pin.
+pub fn store_server_pq_pin(public_key_raw: &[u8]) -> Result<()> {
+    let path = server_pq_pin_path();
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("creating key dir {}", parent.display()))?;
+    }
+    write_locked_down(&path, STANDARD.encode(public_key_raw).as_bytes())
+        .with_context(|| format!("writing server ML-DSA-65 pin {}", path.display()))?;
+    // The pin is public, but only the service may replace it (ADR-0011 widens the dir).
+    #[cfg(windows)]
+    lock_down_key_file(&path);
+    Ok(())
 }
 
 /// Decode and parse a pinned server public key from standard base64.
@@ -340,6 +545,79 @@ mod tests {
 
         std::env::remove_var(KEY_FILE_ENV);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Migration (ADR-0076): an installation with only an Ed25519 key gets an ML-DSA-65
+    /// seed on first start; the Ed25519 key is untouched and both reload unchanged.
+    #[test]
+    fn pq_key_is_generated_next_to_an_existing_ed25519_key() {
+        let _guard = crate::control::TEST_ENV_LOCK.lock().unwrap();
+        let dir = std::env::temp_dir().join(format!("kenny-pqkey-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("kenny-agent.key");
+        std::fs::write(&path, [7u8; 32]).unwrap();
+        std::env::set_var(KEY_FILE_ENV, &path);
+
+        assert_eq!(pq_key_path(), dir.join("kenny-agent.mldsa65.key"));
+        assert_eq!(
+            server_pq_pin_path(),
+            dir.join("kenny-agent.server-mldsa65.pub")
+        );
+        let ed_before = AgentKey::load_or_generate().unwrap().public_key_b64();
+        let pq1 = AgentPqKey::load_or_generate().unwrap();
+        assert_eq!(pq1.public_key_raw().len(), MLDSA65_PUBLIC_KEY_LEN);
+        assert_eq!(std::fs::read(pq_key_path()).unwrap().len(), 32);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = std::fs::metadata(pq_key_path())
+                .unwrap()
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o600, "ML-DSA-65 key file must be 0o600");
+        }
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            [7u8; 32],
+            "Ed25519 seed untouched"
+        );
+        assert_eq!(
+            AgentKey::load_or_generate().unwrap().public_key_b64(),
+            ed_before
+        );
+        let pq2 = AgentPqKey::load_or_generate().unwrap();
+        assert_eq!(pq1.public_key_raw(), pq2.public_key_raw());
+
+        // Server pin: none yet, then stored and reloaded; an explicit pin wins.
+        assert!(load_server_pq_pin(None).unwrap().is_none());
+        store_server_pq_pin(pq1.public_key_raw()).unwrap();
+        assert_eq!(
+            load_server_pq_pin(None).unwrap().as_deref(),
+            Some(pq1.public_key_raw())
+        );
+        let explicit = STANDARD.encode(pq2.public_key_raw());
+        assert!(load_server_pq_pin(Some(&explicit)).unwrap().is_some());
+        assert!(load_server_pq_pin(Some("AAAA")).is_err());
+
+        // A corrupt seed is an error, never silently replaced.
+        std::fs::write(pq_key_path(), [1u8; 5]).unwrap();
+        assert!(AgentPqKey::load_or_generate().is_err());
+
+        std::env::remove_var(KEY_FILE_ENV);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pq_verify_rejects_garbage_without_panicking() {
+        let key = AgentPqKey::from_seed(&[3u8; 32]).unwrap();
+        let sig = key.sign(b"t").unwrap();
+        assert!(verify_pq_sig(key.public_key_raw(), b"t", &sig).is_ok());
+        assert!(verify_pq_sig(key.public_key_raw(), b"u", &sig).is_err());
+        assert!(verify_pq_sig(key.public_key_raw(), b"t", "!!").is_err());
+        assert!(verify_pq_sig(&[0u8; 10], b"t", &sig).is_err());
+        assert!(verify_pq_sig(key.public_key_raw(), b"t", &STANDARD.encode([0u8; 7])).is_err());
+        assert!(AgentPqKey::from_seed(&[0u8; 31]).is_err());
     }
 
     #[test]

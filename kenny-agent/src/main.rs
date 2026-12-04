@@ -70,6 +70,8 @@ static FILE_LOG_GUARD: OnceLock<WorkerGuard> = OnceLock::new();
 
 fn main() {
     init_tracing();
+    // Before any TLS: the WSS tunnel negotiates X25519MLKEM768 through this provider.
+    tunnel::install_crypto_provider();
 
     // Declare per-monitor DPI awareness before any window/screen work so
     // `screen_capture` grabs the full native resolution on HiDPI displays

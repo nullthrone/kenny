@@ -189,6 +189,26 @@ class AgentRegistry:
         if not await self._key_store.verify_signature(agent_id, transcript, agent_sig):
             raise AuthError(f"signature authentication failed for agent {agent_id!r}")
 
+    async def authenticate_hybrid(
+        self,
+        agent_id: str,
+        transcript: bytes,
+        agent_sig: str,
+        agent_pq_sig: str,
+        agent_pq_public_key: str,
+    ) -> None:
+        """Verify a hybrid Ed25519 + ML-DSA-65 ``auth`` over the v2 transcript.
+
+        Both halves must verify (ADR-0076). Raises :class:`AuthError` otherwise.
+        """
+
+        if self._key_store is None:
+            raise AuthError("signature auth unavailable: no key store")
+        if not await self._key_store.verify_hybrid(
+            agent_id, transcript, agent_sig, agent_pq_sig, agent_pq_public_key
+        ):
+            raise AuthError(f"hybrid authentication failed for agent {agent_id!r}")
+
     # POSSIBLY DEAD: the tunnel registers through `register_signed_async` and
     # nothing in production calls this token-only path — only tests do.
     async def register_async(
