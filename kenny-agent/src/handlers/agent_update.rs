@@ -825,12 +825,24 @@ mod tests {
             std::fs::set_permissions(&target, perms).unwrap();
         }
 
-        let mut child = std::process::Command::new(&target)
+        let mut command = std::process::Command::new(&target);
+        // Multicall builds of `sleep` (rust-coreutils, busybox) dispatch on argv[0] and
+        // exit at once under the copy's name, so keep the name they expect.
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            command.arg0("sleep");
+        }
+        let mut child = command
             .arg("30")
             .spawn()
             .expect("spawn child running target");
         // Give the child a moment to appear in the process table.
         std::thread::sleep(std::time::Duration::from_millis(200));
+        assert!(
+            child.try_wait().expect("poll child").is_none(),
+            "child running the copied sleep binary exited early"
+        );
 
         let start = std::time::Instant::now();
         let freed = wait_for_no_process_running(&target, std::time::Duration::from_millis(300));
