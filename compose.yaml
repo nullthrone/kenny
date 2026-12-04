@@ -37,7 +37,11 @@ services:
 
   # Optional TLS terminator (wss/https). Enable with: docker compose --profile tls up
   caddy:
-    image: caddy:2
+    # Pinned to a minor line (patches float, like the server's base images). Caddy
+    # >= 2.10 offers the hybrid post-quantum key exchange X25519MLKEM768 by default, so
+    # agents and browsers get a harvest-now-decrypt-later-safe TLS session; do not set
+    # `curves` without x25519mlkem768.
+    image: caddy:2.11
     profiles: ["tls"]
     depends_on: [server]
     environment:
