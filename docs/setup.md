@@ -107,11 +107,13 @@ interval at startup.
 | `KENNY_SERVER_VERSION` | server | `0.0.0-dev` | Version string shown on the sidebar's fleet line, in the **About kenny** dialog, and in `/api/about`. |
 | `KENNY_LOG_LEVEL` | server | `INFO` | Root log level. Server logs are also persisted to the event store (ADR-0017). Also editable in Admin → System, where a change applies immediately. |
 
-**Agent authentication & identity** (ADR-0022 mutual Ed25519 auth, token rotation):
+**Agent authentication & identity** (ADR-0022 mutual Ed25519 auth, ADR-0076 hybrid Ed25519 + ML-DSA-65, token rotation):
 
 | Variable | Default | Purpose |
 |----------|---------|---------|
 | `KENNY_SERVER_PRIVATE_KEY` | *generated + logged* | Base64 32-byte Ed25519 seed — the server identity agents pin. If unset the server generates one at startup and logs the public key to pin in installers; set it (or `KENNY_SERVER_PRIVATE_KEY_FILE`) to keep identity stable across restarts. |
+| `KENNY_SERVER_PQ_PRIVATE_KEY` | *generated* | Base64 32-byte ML-DSA-65 seed — the post-quantum half of the server identity (ADR-0076). If unset (and `KENNY_SERVER_PQ_PRIVATE_KEY_FILE` too) the server generates one on first start and stores it in the database; agents pin its public key on their first hybrid handshake. Set it next to `KENNY_SERVER_PRIVATE_KEY` when that one is managed outside the database. |
+| `KENNY_REQUIRE_HYBRID_AGENT_AUTH` | `0` | Accept only the hybrid Ed25519 + ML-DSA-65 agent handshake: refuses agents older than protocol 0.24 and the legacy token path. Turn on once every agent runs 0.24. The agent's counterpart is `KENNY_REQUIRE_HYBRID_AUTH=1` (`--require-hybrid-auth`). |
 | `KENNY_TOKEN_GRACE_SECS` | `604800` | Grace window (7 d) during which a rotated agent token still works; `0` = instant invalidation. |
 | `KENNY_KEY_GRACE_SECS` | `604800` | Grace window for a rotated agent public key. |
 | `KENNY_ALLOW_TOKEN_AUTH` | `1` | Accept the legacy bearer-token agent handshake during migration (disable once all agents are enrolled). |
@@ -358,7 +360,11 @@ kenny-agent.exe run                # foreground (default when no subcommand) —
 ```
 
 `--server-pubkey` pins the server identity and `--enroll-token` is the one-time enrollment secret
-(ADR-0022); a bare legacy `--token` is only accepted during the migration window. `install` writes
+(ADR-0022); a bare legacy `--token` is only accepted during the migration window. From protocol
+0.24 the agent also keeps an ML-DSA-65 key next to its Ed25519 key (generated on first start, also on
+upgraded installs) and pins the server's ML-DSA-65 key on its first hybrid handshake, so the handshake
+signatures are hybrid Ed25519 + ML-DSA-65 (ADR-0076). `--server-pq-pubkey` pins that key explicitly;
+`--require-hybrid-auth` (`KENNY_REQUIRE_HYBRID_AUTH=1`) refuses an Ed25519-only server. `install` writes
 `kenny-agent.config.json` next to the exe and registers an auto-start service with
 restart-on-failure recovery. Updates are pushed from the server (no manual reinstall).
 

@@ -163,7 +163,7 @@ jobs:
         env:
           KENNY_E2E: "1"
           KENNY_AGENT_BIN: ${{ github.workspace }}\kenny-agent\target\release\kenny-agent.exe
-        run: python -m pytest tests/test_integration_e2e.py -q
+        run: python -m pytest tests/test_integration_e2e.py tests/test_integration_hybrid_auth.py -q
       - name: Stage artifact
         id: stage
         shell: pwsh
@@ -255,7 +255,7 @@ jobs:
         env:
           KENNY_E2E: "1"
           KENNY_AGENT_BIN: ${{ github.workspace }}/kenny-agent/target/${{ matrix.target }}/release/kenny-agent
-        run: python -m pytest tests/test_integration_e2e.py -q
+        run: python -m pytest tests/test_integration_e2e.py tests/test_integration_hybrid_auth.py -q
       - name: Stage artifact
         id: stage
         working-directory: kenny-agent

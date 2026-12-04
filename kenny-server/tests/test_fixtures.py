@@ -61,6 +61,95 @@ def test_mutual_auth_vectors_byte_exact() -> None:
     agent_pub.verify(base64.b64decode(v["agent_sig_b64"]), transcript)
 
 
+HYBRID_VECTORS_FILE = FIXTURES_DIR / "vectors" / "mutual_auth_hybrid.json"
+
+
+def test_mutual_auth_hybrid_vectors_interop() -> None:
+    """Joined seam for the hybrid handshake (ADR-0076) against the Rust agent.
+
+    Rebuild both v2 transcripts with the server's builders, check them against
+    the recorded length + SHA-256, check that pyca/cryptography derives the same
+    ML-DSA-65 public keys from the seeds as aws-lc-rs did, and verify all four
+    signatures. ``agent_pq_sig_b64`` was made by the Rust agent (aws-lc-rs), so a
+    pass means a Rust-signed hybrid ``auth`` verifies here; the Rust test
+    ``mutual_auth_hybrid_vectors_interop`` verifies the Python-made
+    ``server_pq_sig_b64`` the same way. The hybrid fixture frames must carry
+    exactly the vector values.
+    """
+
+    import hashlib
+
+    from cryptography.hazmat.primitives.asymmetric.mldsa import (
+        MLDSA65PrivateKey,
+        MLDSA65PublicKey,
+    )
+
+    from kenny_server.keystore import (
+        SIG_ALG_HYBRID,
+        build_agent_transcript_v2,
+        build_server_transcript_v2,
+    )
+
+    v = json.loads(HYBRID_VECTORS_FILE.read_text())
+    assert v["sig_alg"] == SIG_ALG_HYBRID
+    b = base64.b64decode
+    server_pq_pub = b(v["server_pq_public_key_b64"])
+    agent_pq_pub = b(v["agent_pq_public_key_b64"])
+    assert (
+        MLDSA65PrivateKey.from_seed_bytes(b(v["server_pq_seed_b64"]))
+        .public_key()
+        .public_bytes_raw()
+        == server_pq_pub
+    )
+    assert (
+        MLDSA65PrivateKey.from_seed_bytes(b(v["agent_pq_seed_b64"]))
+        .public_key()
+        .public_bytes_raw()
+        == agent_pq_pub
+    )
+
+    server_t = build_server_transcript_v2(
+        v["sig_alg"],
+        v["agent_id"],
+        b(v["client_nonce_b64"]),
+        b(v["server_nonce_b64"]),
+        server_pq_pub,
+    )
+    agent_t = build_agent_transcript_v2(server_t, agent_pq_pub)
+    assert len(server_t) == v["server_transcript_len"]
+    assert hashlib.sha256(server_t).hexdigest() == v["server_transcript_sha256"]
+    assert len(agent_t) == v["agent_transcript_len"]
+    assert hashlib.sha256(agent_t).hexdigest() == v["agent_transcript_sha256"]
+
+    Ed25519PublicKey.from_public_bytes(b(v["server_public_key_b64"])).verify(
+        b(v["server_sig_b64"]), server_t
+    )
+    Ed25519PublicKey.from_public_bytes(b(v["agent_public_key_b64"])).verify(
+        b(v["agent_sig_b64"]), agent_t
+    )
+    MLDSA65PublicKey.from_public_bytes(server_pq_pub).verify(b(v["server_pq_sig_b64"]), server_t)
+    # Rust-made (aws-lc-rs) agent signature, verified by Python.
+    MLDSA65PublicKey.from_public_bytes(agent_pq_pub).verify(b(v["agent_pq_sig_b64"]), agent_t)
+
+    challenge = json.loads((FIXTURES_DIR / "challenge_hybrid.json").read_text())
+    assert challenge == {
+        "type": "challenge",
+        "sig_alg": v["sig_alg"],
+        "server_nonce": v["server_nonce_b64"],
+        "server_sig": v["server_sig_b64"],
+        "server_pq_sig": v["server_pq_sig_b64"],
+        "server_pq_public_key": v["server_pq_public_key_b64"],
+    }
+    auth = json.loads((FIXTURES_DIR / "auth_hybrid.json").read_text())
+    assert auth == {
+        "type": "auth",
+        "sig_alg": v["sig_alg"],
+        "agent_sig": v["agent_sig_b64"],
+        "agent_pq_sig": v["agent_pq_sig_b64"],
+        "agent_pq_public_key": v["agent_pq_public_key_b64"],
+    }
+
+
 # -- shared policy decision vectors (ADR-0019 / ADR-0020 / ADR-0064) ---------
 #
 # ``kenny_server/policy.py`` and ``kenny-agent/src/policy.rs`` are hand-written

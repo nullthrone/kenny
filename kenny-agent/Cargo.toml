@@ -32,6 +32,11 @@ sysinfo = "0.39"
 ed25519-dalek = { version = "3", features = ["rand_core"] }
 rand_core = "0.10"
 getrandom = { version = "0.4", features = ["sys_rng"] }
+# Hybrid Ed25519 + ML-DSA-65 mutual auth (ADR-0076): the ML-DSA-65 half (FIPS 204) comes
+# from AWS-LC, a production-grade, FIPS-validated C library (RustCrypto `ml-dsa` is
+# unaudited and deliberately not used). `prebuilt-nasm` keeps the Windows MSVC build free
+# of a NASM install. NOT windows-gated, like ed25519-dalek above.
+aws-lc-rs = { version = "1.19", features = ["prebuilt-nasm"] }
 # Synchronous HTTP client, reused for the one-time enrollment POST (ADR-0022) and the
 # self-update download. Not windows-gated: enrollment runs on every platform's tunnel.
 ureq = { version = "2", default-features = false, features = ["tls", "json"] }

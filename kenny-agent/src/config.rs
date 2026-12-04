@@ -37,6 +37,22 @@ pub struct RunArgs {
     #[arg(long = "server-pubkey", env = "KENNY_SERVER_PUBKEY")]
     pub server_pubkey: Option<String>,
 
+    /// Pinned server ML-DSA-65 public key (standard base64, 1952 bytes) for the hybrid
+    /// handshake (v0.24, ADR-0076). Optional: without it the agent pins the key the server
+    /// presents in its first hybrid `challenge`, authenticated by the Ed25519 pin.
+    #[arg(long = "server-pq-pubkey", env = "KENNY_SERVER_PQ_PUBKEY")]
+    pub server_pq_pubkey: Option<String>,
+
+    /// Refuse an Ed25519-only (legacy) `challenge`: only the hybrid Ed25519 + ML-DSA-65
+    /// form authenticates the server. Turn on once the server runs v0.24 (ADR-0076).
+    #[arg(
+        long = "require-hybrid-auth",
+        env = "KENNY_REQUIRE_HYBRID_AUTH",
+        action = clap::ArgAction::SetTrue,
+        value_parser = clap::builder::BoolishValueParser::new()
+    )]
+    pub require_hybrid_auth: bool,
+
     /// One-time enrollment token (carried by the installer). On first run, when no agent
     /// key exists yet, the agent enrolls its freshly generated public key with the server
     /// over HTTPS using this token. See ADR-0022.
@@ -90,6 +106,17 @@ pub struct TopLevelRunArgs {
     #[arg(long = "server-pubkey", env = "KENNY_SERVER_PUBKEY")]
     pub server_pubkey: Option<String>,
 
+    #[arg(long = "server-pq-pubkey", env = "KENNY_SERVER_PQ_PUBKEY")]
+    pub server_pq_pubkey: Option<String>,
+
+    #[arg(
+        long = "require-hybrid-auth",
+        env = "KENNY_REQUIRE_HYBRID_AUTH",
+        action = clap::ArgAction::SetTrue,
+        value_parser = clap::builder::BoolishValueParser::new()
+    )]
+    pub require_hybrid_auth: bool,
+
     #[arg(long = "enroll-token", env = "KENNY_ENROLL_TOKEN")]
     pub enroll_token: Option<String>,
 
@@ -122,6 +149,8 @@ impl TopLevelRunArgs {
             agent_id,
             token: self.token,
             server_pubkey: self.server_pubkey,
+            server_pq_pubkey: self.server_pq_pubkey,
+            require_hybrid_auth: self.require_hybrid_auth,
             enroll_token: self.enroll_token,
             telemetry_interval_secs: self.telemetry_interval_secs.unwrap_or(900),
         })
@@ -268,6 +297,43 @@ mod tests {
             Some("A6EHv/POEL4dcN0Y50vAmWfk1jCbpQ1fHdyGZBJVMbg=")
         );
         assert_eq!(run.enroll_token.as_deref(), Some("one-time"));
+    }
+
+    /// Hybrid-auth knobs (ADR-0076): off by default, settable by flag and by env (`1`), so
+    /// a service can be switched over through its environment.
+    #[test]
+    fn hybrid_auth_flags_parse_from_flag_and_env() {
+        let _guard = crate::control::TEST_ENV_LOCK.lock().unwrap();
+        let base = [
+            "kenny-agent",
+            "--server",
+            "wss://example/agent/ws",
+            "--agent-id",
+            "example-pc",
+            "--server-pubkey",
+            "A6EHv/POEL4dcN0Y50vAmWfk1jCbpQ1fHdyGZBJVMbg=",
+        ];
+        std::env::remove_var("KENNY_REQUIRE_HYBRID_AUTH");
+        let run = Cli::parse_from(base).run.into_run_args().unwrap();
+        assert!(!run.require_hybrid_auth);
+        assert!(run.server_pq_pubkey.is_none());
+
+        let mut with_flags = base.to_vec();
+        with_flags.extend(["--require-hybrid-auth", "--server-pq-pubkey", "QUJD"]);
+        let run = Cli::parse_from(with_flags).run.into_run_args().unwrap();
+        assert!(run.require_hybrid_auth);
+        assert_eq!(run.server_pq_pubkey.as_deref(), Some("QUJD"));
+
+        for (value, want) in [("1", true), ("true", true), ("0", false), ("false", false)] {
+            std::env::set_var("KENNY_REQUIRE_HYBRID_AUTH", value);
+            let run = Cli::try_parse_from(base)
+                .unwrap_or_else(|e| panic!("env {value}: {e}"))
+                .run
+                .into_run_args()
+                .unwrap();
+            assert_eq!(run.require_hybrid_auth, want, "env {value}");
+        }
+        std::env::remove_var("KENNY_REQUIRE_HYBRID_AUTH");
     }
 
     #[test]

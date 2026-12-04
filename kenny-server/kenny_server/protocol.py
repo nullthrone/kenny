@@ -97,22 +97,37 @@ class Register(BaseModel):
 
 
 class Challenge(BaseModel):
-    """``challenge`` frame: server -> agent, the server's signed nonce (auth step 2)."""
+    """``challenge`` frame: server -> agent, the server's signed nonce (auth step 2).
+
+    ``sig_alg`` is absent in the legacy Ed25519-only form and
+    ``"ed25519+ml-dsa-65"`` in the hybrid form (v0.24, ADR-0076), which also
+    carries the ML-DSA-65 signature and the server's ML-DSA-65 public key.
+    """
 
     model_config = ConfigDict(extra="forbid")
 
     type: Literal["challenge"] = "challenge"
+    sig_alg: str | None = None
     server_nonce: str
     server_sig: str
+    server_pq_sig: str | None = None
+    server_pq_public_key: str | None = None
 
 
 class Auth(BaseModel):
-    """``auth`` frame: agent -> server, the agent's signature (auth step 3)."""
+    """``auth`` frame: agent -> server, the agent's signature (auth step 3).
+
+    Mirrors :class:`Challenge`: the hybrid form adds ``sig_alg``,
+    ``agent_pq_sig`` and ``agent_pq_public_key``.
+    """
 
     model_config = ConfigDict(extra="forbid")
 
     type: Literal["auth"] = "auth"
+    sig_alg: str | None = None
     agent_sig: str
+    agent_pq_sig: str | None = None
+    agent_pq_public_key: str | None = None
 
 
 class Request(BaseModel):

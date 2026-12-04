@@ -28,7 +28,7 @@ use tracing::{debug, error, info, warn};
 
 use crate::config::Config;
 use crate::dispatch;
-use crate::keys::{self, AgentKey};
+use crate::keys::{self, AgentKey, AgentPqKey};
 use crate::protocol::{Frame, Register, RegisterMeta, PROTOCOL_VERSION};
 use crate::telemetry::scheduler;
 
@@ -184,9 +184,21 @@ async fn serve_once(
     } else {
         None
     };
+    // The ML-DSA-65 half of the hybrid identity (v0.24, ADR-0076). Generated on the first
+    // start of an agent that already has an Ed25519 key; never touches that key.
+    let agent_pq_key = if signature_path {
+        Some(AgentPqKey::load_or_generate()?)
+    } else {
+        None
+    };
     let pinned_server_key = match &config.server_pubkey {
         Some(b64) => Some(keys::parse_server_pubkey(b64)?),
         None => None,
+    };
+    let pinned_server_pq = if signature_path {
+        keys::load_server_pq_pin(config.server_pq_pubkey.as_deref())?
+    } else {
+        None
     };
 
     info!(server = %config.server, signature_path, "connecting");
@@ -255,23 +267,47 @@ async fn serve_once(
             .as_deref()
             .expect("client nonce present on signature path");
 
+        let agent_pq_key = agent_pq_key
+            .as_ref()
+            .expect("agent ML-DSA-65 key present on signature path");
+
         let handshake = run_handshake(
             &mut stream,
             &tx,
             &config.agent_id,
             client_nonce_b64,
-            server_key,
+            ServerPins {
+                ed25519: server_key,
+                ml_dsa_65: pinned_server_pq.as_deref(),
+                require_hybrid: config.require_hybrid_auth,
+            },
             agent_key,
+            agent_pq_key,
         )
         .await;
-        if let Err(e) = handshake {
-            warn!(error = %e, "mutual-auth handshake failed; aborting session before dispatch");
-            // Tear down the writer and bail; the backoff loop reconnects.
-            drop(tx);
-            let _ = writer.await;
-            return Err(e);
+        match handshake {
+            Err(e) => {
+                warn!(error = %e, "mutual-auth handshake failed; aborting session before dispatch");
+                // Tear down the writer and bail; the backoff loop reconnects.
+                drop(tx);
+                let _ = writer.await;
+                return Err(e);
+            }
+            Ok(outcome) => {
+                if let Some(pq) = outcome.learned_server_pq {
+                    // Trust on first use, authenticated by the Ed25519 pin (ADR-0076). A
+                    // failed write only means the key is learned again next session.
+                    match keys::store_server_pq_pin(&pq) {
+                        Ok(()) => info!("pinned the server ML-DSA-65 key"),
+                        Err(e) => warn!(error = %e, "could not persist the server ML-DSA-65 pin"),
+                    }
+                }
+                info!(
+                    hybrid = outcome.hybrid,
+                    "mutual-auth handshake complete; server identity verified"
+                );
+            }
         }
-        info!("mutual-auth handshake complete; server identity verified");
     }
 
     // Telemetry scheduler. Its first collection waits for this session's first `policy`
@@ -358,21 +394,47 @@ async fn serve_once(
     read_result
 }
 
+/// What the agent pins about the server for the handshake.
+struct ServerPins<'a> {
+    /// The installed Ed25519 pin (always present on the signature path).
+    ed25519: &'a ed25519_dalek::VerifyingKey,
+    /// The ML-DSA-65 pin, explicit or learned; `None` until the first hybrid handshake.
+    ml_dsa_65: Option<&'a [u8]>,
+    /// Refuse the legacy Ed25519-only `challenge` (`--require-hybrid-auth`).
+    require_hybrid: bool,
+}
+
+/// Result of a successful handshake.
+#[derive(Debug, PartialEq)]
+struct HandshakeOutcome {
+    /// Whether the hybrid Ed25519 + ML-DSA-65 form was used.
+    hybrid: bool,
+    /// A server ML-DSA-65 key verified on first use, for the caller to persist as the pin.
+    learned_server_pq: Option<Vec<u8>>,
+}
+
 /// Run the v0.8 mutual-auth challenge-response over an already-connected stream.
 ///
 /// `register` has already been sent through `tx`. Here we block on the next inbound
 /// frame, which MUST be `challenge`; rebuild the transcript, verify `server_sig` against
 /// the pinned key, and reply with `auth` (the agent's signature over the same
-/// transcript). Returns `Ok(())` only when the server's identity is proven — the caller
+/// transcript). Returns `Ok` only when the server's identity is proven — the caller
 /// gates ALL request dispatch on that. Any deviation is an error and no `auth` is sent.
+///
+/// The `challenge` form selects the algorithm (v0.24, ADR-0076): a hybrid challenge must
+/// verify under BOTH the Ed25519 pin and the server ML-DSA-65 key (which must equal the
+/// ML-DSA-65 pin when there is one) and is answered with a hybrid `auth`; a legacy
+/// challenge is accepted unless `require_hybrid` is set and answered with a legacy `auth`
+/// (a pre-0.24 server rejects unknown `auth` fields).
 async fn run_handshake<S>(
     stream: &mut S,
     tx: &mpsc::Sender<Frame>,
     agent_id: &str,
     client_nonce_b64: &str,
-    server_key: &ed25519_dalek::VerifyingKey,
+    pins: ServerPins<'_>,
     agent_key: &AgentKey,
-) -> anyhow::Result<()>
+    agent_pq_key: &AgentPqKey,
+) -> anyhow::Result<HandshakeOutcome>
 where
     S: StreamExt<Item = Result<Message, tokio_tungstenite::tungstenite::Error>> + Unpin,
 {
@@ -412,16 +474,80 @@ where
     let server_nonce_raw = STANDARD
         .decode(challenge.server_nonce.trim())
         .map_err(|e| anyhow::anyhow!("server_nonce is not base64: {e}"))?;
-    let transcript = keys::build_transcript(agent_id, &client_nonce_raw, &server_nonce_raw);
+    let (auth, outcome) = match challenge.sig_alg.as_deref() {
+        None => {
+            if pins.require_hybrid {
+                anyhow::bail!("server sent an Ed25519-only challenge and hybrid auth is required");
+            }
+            if pins.ml_dsa_65.is_some() {
+                warn!("server sent an Ed25519-only challenge although an ML-DSA-65 pin exists");
+            }
+            let transcript = keys::build_transcript(agent_id, &client_nonce_raw, &server_nonce_raw);
+            keys::verify_server_sig(pins.ed25519, &transcript, &challenge.server_sig)?;
+            // Server identity proven: sign the SAME transcript.
+            let auth = crate::protocol::Auth {
+                agent_sig: agent_key.sign(&transcript),
+                ..Default::default()
+            };
+            (
+                auth,
+                HandshakeOutcome {
+                    hybrid: false,
+                    learned_server_pq: None,
+                },
+            )
+        }
+        Some(keys::SIG_ALG_HYBRID) => {
+            let server_pq =
+                keys::parse_pq_pubkey(challenge.server_pq_public_key.as_deref().ok_or_else(
+                    || anyhow::anyhow!("hybrid challenge without server_pq_public_key"),
+                )?)?;
+            if let Some(pin) = pins.ml_dsa_65 {
+                if pin != server_pq.as_slice() {
+                    anyhow::bail!("server ML-DSA-65 key differs from the pinned key");
+                }
+            }
+            let server_t = keys::build_server_transcript_v2(
+                keys::SIG_ALG_HYBRID,
+                agent_id,
+                &client_nonce_raw,
+                &server_nonce_raw,
+                &server_pq,
+            );
+            // Both halves must verify. The Ed25519 half covers the ML-DSA-65 key, which is
+            // what makes learning it on first use safe.
+            keys::verify_server_sig(pins.ed25519, &server_t, &challenge.server_sig)?;
+            keys::verify_pq_sig(
+                &server_pq,
+                &server_t,
+                challenge
+                    .server_pq_sig
+                    .as_deref()
+                    .ok_or_else(|| anyhow::anyhow!("hybrid challenge without server_pq_sig"))?,
+            )?;
+            let agent_t = keys::build_agent_transcript_v2(&server_t, agent_pq_key.public_key_raw());
+            let auth = crate::protocol::Auth {
+                sig_alg: Some(keys::SIG_ALG_HYBRID.to_string()),
+                agent_sig: agent_key.sign(&agent_t),
+                agent_pq_sig: Some(agent_pq_key.sign(&agent_t)?),
+                agent_pq_public_key: Some(STANDARD.encode(agent_pq_key.public_key_raw())),
+            };
+            let learned = pins.ml_dsa_65.is_none().then_some(server_pq);
+            (
+                auth,
+                HandshakeOutcome {
+                    hybrid: true,
+                    learned_server_pq: learned,
+                },
+            )
+        }
+        Some(other) => anyhow::bail!("unknown challenge sig_alg {other:?}"),
+    };
 
-    keys::verify_server_sig(server_key, &transcript, &challenge.server_sig)?;
-
-    // Server identity proven: sign the SAME transcript and send `auth`.
-    let agent_sig = agent_key.sign(&transcript);
-    tx.send(Frame::Auth(crate::protocol::Auth { agent_sig }))
+    tx.send(Frame::Auth(auth))
         .await
         .map_err(|_| anyhow::anyhow!("outbound channel closed before sending auth"))?;
-    Ok(())
+    Ok(outcome)
 }
 
 /// Human-readable tag for an unexpected handshake frame (for log/error messages).
@@ -647,15 +773,20 @@ mod tests {
     /// Build a `Config` for the signature path against `ws_url`, with the agent key file
     /// preloaded from `AGENT_SEED` and the server pin set to `SERVER_SEED`'s public key.
     fn signature_config(ws_url: &str, key_path: &std::path::Path) -> Config {
-        // Preload the agent's persisted seed so `load_or_generate` reuses it.
+        // Preload the agent's persisted seed so `load_or_generate` reuses it, and start
+        // without an ML-DSA-65 key or server pin (a pre-0.24 installation).
         std::fs::write(key_path, AGENT_SEED).unwrap();
         std::env::set_var(crate::keys::KEY_FILE_ENV, key_path);
+        let _ = std::fs::remove_file(crate::keys::pq_key_path());
+        let _ = std::fs::remove_file(crate::keys::server_pq_pin_path());
         let server_pub = SigningKey::from_bytes(&SERVER_SEED).verifying_key();
         Config {
             server: ws_url.to_string(),
             agent_id: "example-pc".to_string(),
             token: None,
             server_pubkey: Some(STANDARD.encode(server_pub.to_bytes())),
+            server_pq_pubkey: None,
+            require_hybrid_auth: false,
             enroll_token: None,
             telemetry_interval_secs: 3600,
         }
@@ -720,6 +851,7 @@ mod tests {
             let challenge = Frame::Challenge(crate::protocol::Challenge {
                 server_nonce: STANDARD.encode(server_nonce_raw),
                 server_sig,
+                ..Default::default()
             });
             ws.send(Message::Text(
                 serde_json::to_string(&challenge).unwrap().into(),
@@ -809,6 +941,7 @@ mod tests {
             let challenge = Frame::Challenge(crate::protocol::Challenge {
                 server_nonce: STANDARD.encode(server_nonce_raw),
                 server_sig: bad_sig,
+                ..Default::default()
             });
             ws.send(Message::Text(
                 serde_json::to_string(&challenge).unwrap().into(),
@@ -857,6 +990,310 @@ mod tests {
         let _ = std::fs::remove_file(&key_path);
     }
 
+    /// Throwaway ML-DSA-65 seeds (the golden hybrid vectors' material).
+    const SERVER_PQ_SEED: [u8; 32] = [
+        0x40, 0x41, 0x42, 0x43, 0x44, 0x45, 0x46, 0x47, 0x48, 0x49, 0x4a, 0x4b, 0x4c, 0x4d, 0x4e,
+        0x4f, 0x50, 0x51, 0x52, 0x53, 0x54, 0x55, 0x56, 0x57, 0x58, 0x59, 0x5a, 0x5b, 0x5c, 0x5d,
+        0x5e, 0x5f,
+    ];
+
+    /// A hybrid challenge as the v0.24 server builds it, for `client_nonce_raw`.
+    fn hybrid_challenge(
+        agent_id: &str,
+        client_nonce_raw: &[u8],
+        ed_seed: &[u8; 32],
+        pq_seed: &[u8; 32],
+    ) -> (crate::protocol::Challenge, Vec<u8>) {
+        let server_pq = AgentPqKey::from_seed(pq_seed).unwrap();
+        let server_nonce_raw = [0xEFu8; 32];
+        let server_t = keys::build_server_transcript_v2(
+            keys::SIG_ALG_HYBRID,
+            agent_id,
+            client_nonce_raw,
+            &server_nonce_raw,
+            server_pq.public_key_raw(),
+        );
+        let challenge = crate::protocol::Challenge {
+            sig_alg: Some(keys::SIG_ALG_HYBRID.to_string()),
+            server_nonce: STANDARD.encode(server_nonce_raw),
+            server_sig: STANDARD.encode(SigningKey::from_bytes(ed_seed).sign(&server_t).to_bytes()),
+            server_pq_sig: Some(server_pq.sign(&server_t).unwrap()),
+            server_pq_public_key: Some(STANDARD.encode(server_pq.public_key_raw())),
+        };
+        (challenge, server_t)
+    }
+
+    /// Drive `run_handshake` against a canned `challenge`; return its result and the
+    /// `auth` frame the agent sent (if any).
+    async fn handshake_with(
+        challenge: crate::protocol::Challenge,
+        pq_pin: Option<&[u8]>,
+        require_hybrid: bool,
+    ) -> (
+        anyhow::Result<HandshakeOutcome>,
+        Option<crate::protocol::Auth>,
+    ) {
+        let text = serde_json::to_string(&Frame::Challenge(challenge)).unwrap();
+        let mut stream = futures_util::stream::iter(vec![Ok::<
+            _,
+            tokio_tungstenite::tungstenite::Error,
+        >(Message::Text(text.into()))]);
+        let (tx, mut rx) = mpsc::channel::<Frame>(4);
+        let server_pub = SigningKey::from_bytes(&SERVER_SEED).verifying_key();
+        let agent_key = AgentKey::from_seed(AGENT_SEED);
+        let agent_pq = AgentPqKey::from_seed(&[0x60u8; 32]).unwrap();
+        let result = run_handshake(
+            &mut stream,
+            &tx,
+            "example-pc",
+            &STANDARD.encode([0x11u8; 32]),
+            ServerPins {
+                ed25519: &server_pub,
+                ml_dsa_65: pq_pin,
+                require_hybrid,
+            },
+            &agent_key,
+            &agent_pq,
+        )
+        .await;
+        drop(tx);
+        let auth = match rx.recv().await {
+            Some(Frame::Auth(a)) => Some(a),
+            _ => None,
+        };
+        (result, auth)
+    }
+
+    #[tokio::test]
+    async fn hybrid_challenge_is_answered_with_a_verifiable_hybrid_auth() {
+        let (challenge, server_t) =
+            hybrid_challenge("example-pc", &[0x11u8; 32], &SERVER_SEED, &SERVER_PQ_SEED);
+        let (result, auth) = handshake_with(challenge, None, false).await;
+        let outcome = result.expect("a correctly signed hybrid challenge must verify");
+        assert!(outcome.hybrid);
+        let server_pq = AgentPqKey::from_seed(&SERVER_PQ_SEED).unwrap();
+        assert_eq!(
+            outcome.learned_server_pq.as_deref(),
+            Some(server_pq.public_key_raw()),
+            "without a pin the verified server key is learned"
+        );
+
+        let auth = auth.expect("hybrid auth sent");
+        assert_eq!(auth.sig_alg.as_deref(), Some(keys::SIG_ALG_HYBRID));
+        let agent_pq_pub =
+            keys::parse_pq_pubkey(auth.agent_pq_public_key.as_deref().unwrap()).unwrap();
+        let agent_t = keys::build_agent_transcript_v2(&server_t, &agent_pq_pub);
+        keys::verify_server_sig(
+            &SigningKey::from_bytes(&AGENT_SEED).verifying_key(),
+            &agent_t,
+            &auth.agent_sig,
+        )
+        .expect("Ed25519 half verifies over the agent transcript");
+        keys::verify_pq_sig(
+            &agent_pq_pub,
+            &agent_t,
+            auth.agent_pq_sig.as_deref().unwrap(),
+        )
+        .expect("ML-DSA-65 half verifies over the agent transcript");
+    }
+
+    #[tokio::test]
+    async fn hybrid_challenge_with_a_known_pin_learns_nothing() {
+        let (challenge, _) =
+            hybrid_challenge("example-pc", &[0x11u8; 32], &SERVER_SEED, &SERVER_PQ_SEED);
+        let pin = AgentPqKey::from_seed(&SERVER_PQ_SEED)
+            .unwrap()
+            .public_key_raw()
+            .to_vec();
+        let (result, auth) = handshake_with(challenge, Some(&pin), true).await;
+        let outcome = result.unwrap();
+        assert!(outcome.hybrid && outcome.learned_server_pq.is_none());
+        assert!(auth.is_some());
+    }
+
+    #[tokio::test]
+    async fn hybrid_challenge_with_a_different_pq_key_is_refused() {
+        // Correct Ed25519 half, but an ML-DSA-65 key other than the pinned one.
+        let (challenge, _) =
+            hybrid_challenge("example-pc", &[0x11u8; 32], &SERVER_SEED, &[0x01u8; 32]);
+        let pin = AgentPqKey::from_seed(&SERVER_PQ_SEED)
+            .unwrap()
+            .public_key_raw()
+            .to_vec();
+        let (result, auth) = handshake_with(challenge, Some(&pin), false).await;
+        assert!(result.is_err());
+        assert!(auth.is_none(), "no auth after a refused challenge");
+    }
+
+    #[tokio::test]
+    async fn hybrid_challenge_needs_both_halves() {
+        // Wrong Ed25519 key: the ML-DSA-65 half alone must not authenticate the server.
+        let (challenge, _) =
+            hybrid_challenge("example-pc", &[0x11u8; 32], &WRONG_SEED, &SERVER_PQ_SEED);
+        let (result, auth) = handshake_with(challenge, None, false).await;
+        assert!(result.is_err() && auth.is_none());
+
+        // Broken ML-DSA-65 half: the Ed25519 half alone must not either.
+        let (mut challenge, _) =
+            hybrid_challenge("example-pc", &[0x11u8; 32], &SERVER_SEED, &SERVER_PQ_SEED);
+        challenge.server_pq_sig = Some(STANDARD.encode([0u8; keys::MLDSA65_SIGNATURE_LEN]));
+        let (result, auth) = handshake_with(challenge, None, false).await;
+        assert!(result.is_err() && auth.is_none());
+
+        // Stripped ML-DSA-65 half.
+        let (mut challenge, _) =
+            hybrid_challenge("example-pc", &[0x11u8; 32], &SERVER_SEED, &SERVER_PQ_SEED);
+        challenge.server_pq_sig = None;
+        let (result, auth) = handshake_with(challenge, None, false).await;
+        assert!(result.is_err() && auth.is_none());
+    }
+
+    #[tokio::test]
+    async fn legacy_challenge_policy() {
+        let client_nonce_raw = [0x11u8; 32];
+        let server_nonce_raw = [0xABu8; 32];
+        let t = keys::build_transcript("example-pc", &client_nonce_raw, &server_nonce_raw);
+        let legacy = crate::protocol::Challenge {
+            server_nonce: STANDARD.encode(server_nonce_raw),
+            server_sig: STANDARD.encode(SigningKey::from_bytes(&SERVER_SEED).sign(&t).to_bytes()),
+            ..Default::default()
+        };
+
+        // Transition default: accepted (a pre-0.24 server), answered in the legacy form.
+        let (result, auth) = handshake_with(legacy.clone(), None, false).await;
+        assert_eq!(
+            result.unwrap(),
+            HandshakeOutcome {
+                hybrid: false,
+                learned_server_pq: None
+            }
+        );
+        let auth = auth.unwrap();
+        assert_eq!(
+            serde_json::to_value(Frame::Auth(auth))
+                .unwrap()
+                .as_object()
+                .unwrap()
+                .len(),
+            2,
+            "a legacy auth carries only type + agent_sig (old servers forbid extra fields)"
+        );
+
+        // Hybrid required: refused, no auth.
+        let (result, auth) = handshake_with(legacy, None, true).await;
+        assert!(result.is_err() && auth.is_none());
+    }
+
+    #[tokio::test]
+    async fn unknown_sig_alg_is_refused() {
+        let (mut challenge, _) =
+            hybrid_challenge("example-pc", &[0x11u8; 32], &SERVER_SEED, &SERVER_PQ_SEED);
+        challenge.sig_alg = Some("rsa".to_string());
+        let (result, auth) = handshake_with(challenge, None, false).await;
+        assert!(result.is_err() && auth.is_none());
+    }
+
+    /// End to end through `serve_once`: an upgraded agent (Ed25519 key only on disk) meets
+    /// a v0.24 server, generates its ML-DSA-65 key, completes the hybrid handshake, and
+    /// pins the server's ML-DSA-65 key; the Ed25519 key file is unchanged.
+    #[allow(clippy::await_holding_lock)]
+    #[tokio::test]
+    async fn upgraded_agent_completes_hybrid_handshake_and_pins_server_key() {
+        let _g = crate::control::TEST_ENV_LOCK.lock().unwrap();
+        let key_path = std::env::temp_dir().join("kenny-tunnel-hybrid.key");
+        let _ = std::fs::remove_file(&key_path);
+        let (url, listener) = bind_mock().await;
+        let config = signature_config(&url, &key_path);
+        assert!(!keys::pq_key_path().exists());
+
+        let server = tokio::spawn(async move {
+            let (sock, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(sock).await.unwrap();
+            let reg = match next_frame(&mut ws).await {
+                Some(Frame::Register(r)) => r,
+                other => panic!("expected register, got {other:?}"),
+            };
+            assert_eq!(reg.protocol.as_deref(), Some(PROTOCOL_VERSION));
+            let client_nonce_raw = STANDARD.decode(reg.client_nonce.unwrap()).unwrap();
+            let (challenge, server_t) = hybrid_challenge(
+                &reg.agent_id,
+                &client_nonce_raw,
+                &SERVER_SEED,
+                &SERVER_PQ_SEED,
+            );
+            ws.send(Message::Text(
+                serde_json::to_string(&Frame::Challenge(challenge))
+                    .unwrap()
+                    .into(),
+            ))
+            .await
+            .unwrap();
+            let auth = match next_frame(&mut ws).await {
+                Some(Frame::Auth(a)) => a,
+                other => panic!("expected auth, got {other:?}"),
+            };
+            let agent_pq_pub =
+                keys::parse_pq_pubkey(auth.agent_pq_public_key.as_deref().unwrap()).unwrap();
+            let agent_t = keys::build_agent_transcript_v2(&server_t, &agent_pq_pub);
+            keys::verify_pq_sig(
+                &agent_pq_pub,
+                &agent_t,
+                auth.agent_pq_sig.as_deref().unwrap(),
+            )
+            .unwrap();
+            keys::verify_server_sig(
+                &SigningKey::from_bytes(&AGENT_SEED).verifying_key(),
+                &agent_t,
+                &auth.agent_sig,
+            )
+            .unwrap();
+            agent_pq_pub
+        });
+
+        let (_tx, never) = tokio::sync::watch::channel(false);
+        let mut shutdown = never;
+        let agent = tokio::spawn(async move {
+            let _ = serve_once(&config, &mut shutdown).await;
+        });
+        let agent_pq_pub = tokio::time::timeout(Duration::from_secs(15), server)
+            .await
+            .expect("server task timed out")
+            .unwrap();
+        // Give the agent a moment to persist the pin after sending auth.
+        for _ in 0..50 {
+            if keys::server_pq_pin_path().exists() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        agent.abort();
+
+        assert_eq!(
+            std::fs::read(&key_path).unwrap(),
+            AGENT_SEED,
+            "Ed25519 key untouched"
+        );
+        let pq_seed = std::fs::read(keys::pq_key_path()).unwrap();
+        assert_eq!(
+            AgentPqKey::from_seed(&pq_seed).unwrap().public_key_raw(),
+            agent_pq_pub.as_slice(),
+            "the persisted ML-DSA-65 seed is the key the agent presented"
+        );
+        assert_eq!(
+            keys::load_server_pq_pin(None).unwrap().as_deref(),
+            Some(
+                AgentPqKey::from_seed(&SERVER_PQ_SEED)
+                    .unwrap()
+                    .public_key_raw()
+            )
+        );
+
+        let _ = std::fs::remove_file(keys::pq_key_path());
+        let _ = std::fs::remove_file(keys::server_pq_pin_path());
+        std::env::remove_var(crate::keys::KEY_FILE_ENV);
+        let _ = std::fs::remove_file(&key_path);
+    }
+
     /// REGRESSION: `run_until` must record the configured server host into the
     /// `agent_update` allowlist. Both the foreground (`run`) and the Windows service
     /// (`run-service`) paths funnel through `run_until`; the service path previously
@@ -873,6 +1310,8 @@ mod tests {
             agent_id: "example-pc".to_string(),
             token: Some("legacy-token".to_string()),
             server_pubkey: None,
+            server_pq_pubkey: None,
+            require_hybrid_auth: false,
             enroll_token: None,
             telemetry_interval_secs: 3600,
         };

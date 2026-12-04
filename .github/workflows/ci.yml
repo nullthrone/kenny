@@ -186,7 +186,7 @@ jobs:
         env:
           KENNY_E2E: "1"
           KENNY_AGENT_BIN: ${{ github.workspace }}/kenny-agent/target/debug/kenny-agent
-        run: python -m pytest tests/test_integration_e2e.py -q
+        run: python -m pytest tests/test_integration_e2e.py tests/test_integration_hybrid_auth.py -q
 
   e2e-windows:
     name: real agent <-> server (Windows)
@@ -216,4 +216,4 @@ jobs:
         env:
           KENNY_E2E: "1"
           KENNY_AGENT_BIN: ${{ github.workspace }}\kenny-agent\target\debug\kenny-agent.exe
-        run: python -m pytest tests/test_integration_e2e.py -q
+        run: python -m pytest tests/test_integration_e2e.py tests/test_integration_hybrid_auth.py -q
