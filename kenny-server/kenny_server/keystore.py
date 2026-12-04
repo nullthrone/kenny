@@ -56,6 +56,8 @@ _TRANSCRIPT_LABEL = b"kenny-mutual-auth-v1"
 _TRANSCRIPT_LABEL_V2 = b"kenny-mutual-auth-v2"
 
 #: ``sig_alg`` of the legacy form (never put on the wire: the field is omitted).
+# POSSIBLY DEAD: nothing reads this constant, not even tests — the legacy path
+# is chosen by omitting `sig_alg`. Keep it only if it should name the value.
 SIG_ALG_ED25519 = "ed25519"
 #: ``sig_alg`` of the hybrid form: both halves must verify.
 SIG_ALG_HYBRID = "ed25519+ml-dsa-65"
