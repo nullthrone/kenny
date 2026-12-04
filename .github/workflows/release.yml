@@ -1,8 +1,12 @@
 name: Release
 
-# Tag a version to publish: the server image to GHCR and the Windows agent binary
-# (sha256, optionally code-signed) as a GitHub Release asset.
-#   git tag v0.1.0 && git push origin v0.1.0
+# Publishes a stable version: the server image to GHCR and the agent binaries
+# (sha256, Windows optionally code-signed) as GitHub Release assets.
+# release-please.yml calls this workflow (workflow_call, input `tag`) when the owner
+# merges the release PR: release-please has then created the tag and the GitHub Release,
+# and the jobs below attach the assets to that release. A tag created with GITHUB_TOKEN
+# does not trigger `push: tags`, which is why the call is explicit. A manually pushed
+# `v*` tag still runs this workflow directly.
 #
 # This is the stable channel (ADR-0048): a non-prerelease GitHub Release, so
 # `GET /repos/{repo}/releases/latest` (which excludes prereleases by definition)
@@ -11,6 +15,12 @@ name: Release
 on:
   push:
     tags: ["v*"]
+  workflow_call:
+    inputs:
+      tag:
+        description: 'Release tag created by release-please, e.g. "v2.9.0".'
+        required: true
+        type: string
 
 permissions:
   contents: write   # create the GitHub Release + upload assets
@@ -21,7 +31,10 @@ jobs:
     name: Publish stable release
     uses: ./.github/workflows/_release-artifacts.yml
     with:
-      version: ${{ github.ref_name }}
+      # Under workflow_call github.ref_name is the caller's branch (main), so the tag
+      # comes from the input; a direct tag push leaves the input empty.
+      version: ${{ inputs.tag || github.ref_name }}
+      ref: ${{ inputs.tag || github.ref }}
       prerelease: false
       channel: stable
     secrets: inherit

@@ -4,7 +4,8 @@ name: Release artifacts (reusable)
 # kenny-server image to GHCR, the Windows agent binary, and the two Linux musl agent
 # binaries, as GitHub Release assets + GHCR image tags for the given `version`/`channel`.
 #
-# Callers: release.yml (stable, triggered by a `v*` tag push) and release-dev.yml (dev,
+# Callers: release.yml (stable, called by release-please.yml when the release PR is merged,
+# or triggered by a manual `v*` tag push) and release-dev.yml (dev,
 # triggered by a `main` push, synthesizing a prerelease version). Both call this with
 # `secrets: inherit` so the code-signing cert and GITHUB_TOKEN reach these jobs unchanged.
 #
@@ -29,6 +30,11 @@ on:
         description: 'Release channel: "stable" or "dev" (ADR-0048).'
         required: true
         type: string
+      ref:
+        description: "Git ref to build (the stable tag). Empty builds the triggering commit (dev)."
+        required: false
+        type: string
+        default: ""
       extra_image_tags:
         description: "Extra newline-separated docker/metadata-action tag lines, appended verbatim."
         required: false
@@ -50,6 +56,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref }}
       - name: Compute image tag strings
         id: verstr
         run: |
@@ -138,6 +146,8 @@ jobs:
       HAS_CERT: ${{ secrets.WINDOWS_CERT_BASE64 != '' }}
     steps:
       - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref }}
       - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable
       - name: Build release binary
         working-directory: kenny-agent
@@ -204,9 +214,9 @@ jobs:
     # Depends on agent-binary so the Release (and, for a dev tag that doesn't exist yet,
     # the git tag itself — softprops/action-gh-release creates it from `tag_name`) is
     # created exactly once by the Windows job, instead of two jobs racing to create the
-    # same tag/release in parallel. Stable releases are unaffected (the tag already
-    # exists from the triggering `git push origin vX` before CI runs); dev releases are
-    # the case this actually protects.
+    # same tag/release in parallel. Stable releases are unaffected (release-please, or a
+    # manual tag push, has created the tag before these jobs run, and softprops attaches
+    # to the existing release); dev releases are the case this actually protects.
     needs: agent-binary
     strategy:
       fail-fast: false
@@ -221,6 +231,8 @@ jobs:
             e2e: false
     steps:
       - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref }}
       - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable
       # `cross` cross-compiles a fully static musl binary inside a target-matched Docker
       # image (C toolchain for bundled rusqlite included), so no host musl setup is needed.

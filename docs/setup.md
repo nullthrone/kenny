@@ -419,15 +419,25 @@ on the host (ADR-0034).
 
 ## Releases (GHCR image + agent binaries)
 
-Tag a version to publish (`.github/workflows/release.yml`):
+Stable releases come from release-please (`.github/workflows/release-please.yml`). It keeps a
+release PR open on `main` that collects the Conventional Commits since the last release into
+`CHANGELOG.md` and proposes the next version (`fix` → patch, `feat` → minor, breaking → major).
+Merging that PR creates the `v*` tag and the GitHub Release, then calls
+`.github/workflows/release.yml` to build, verify and publish the artifacts below. The agent and
+server versions come from the tag at build time, not from the package manifests.
 
-```bash
-git tag v0.2.0 && git push origin v0.2.0
-```
+- The release PR is opened by `GITHUB_TOKEN`, so it starts no checks by itself. Close and reopen
+  it to run the pull-request checks, wait for them to pass, then squash-merge it. If
+  release-please updates the PR afterwards, close and reopen it again.
+- The repository setting *Allow GitHub Actions to create and approve pull requests* must be on,
+  or release-please cannot open the PR.
+- A manually pushed `v*` tag still runs `release.yml` directly.
 
 ```mermaid
 flowchart LR
-  Tag["git tag v*"] --> RW["release.yml"]
+  PR["release PR merged"] --> RP["release-please.yml<br/>(tag + GitHub Release)"]
+  RP --> RW["release.yml"]
+  Tag["manual git tag v*"] --> RW
   RW --> Img["server image →<br/>ghcr.io/&lt;owner&gt;/kenny-server:&lt;tag&gt;"]
   RW --> Exe["kenny-agent.exe<br/>(windows-latest)"]
   RW --> Lnx["kenny-agent musl<br/>(x86_64 + aarch64)"]
@@ -450,15 +460,15 @@ flowchart LR
 
 ### Dev channel (ADR-0048)
 
-Every push to `main` additionally publishes a **prerelease** build (`.github/workflows/release-dev.yml`,
-tag `v<next-patch>-dev.<run_number>`) via the same shared job body
+Every push to `main` except the release PR's merge commit additionally publishes a **prerelease**
+build (`.github/workflows/release-dev.yml`, tag `v<next-patch>-dev.<run_number>`) via the same shared job body
 (`.github/workflows/_release-artifacts.yml`) and the same publish gate (image smoke test, e2e
-against the exact release binary) as a stable tag — nothing about how an artifact is verified
+against the exact release binary) as a stable release — nothing about how an artifact is verified
 differs by channel. Because GitHub Releases marks it `prerelease: true`, the stable resolution
 path (`GET /repos/{repo}/releases/latest`) never sees it, so the dev channel cannot affect stable
 agents or the stable server image. The reverse does not hold: the dev channel serves the
-**highest release by semver across both kinds**, so a stable release cut after the last `main`
-push (say `v2.5.0` after `v2.4.1-dev.88`) is what a dev-channel PC gets until the next dev build
+**highest release by semver across both kinds**, so a stable release cut after the last dev
+build (say `v2.5.0` after `v2.4.1-dev.88`) is what a dev-channel PC gets until the next dev build
 outranks it. A dev-channel PC is never held behind the stable fleet, and it may run a
 stable-built binary, which then reports `channel: stable` while its desired channel stays `dev`.
 The server image also gets a floating `:edge` GHCR tag as a convenience `docker pull` alias;

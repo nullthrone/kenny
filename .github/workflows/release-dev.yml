@@ -37,6 +37,11 @@ permissions:
 jobs:
   compute-version:
     name: Compute dev version tag
+    # The squash commit of a merged release-please PR ("chore: release X.Y.Z", the
+    # pull-request-title-pattern in release-please-config.json) publishes the stable
+    # release of the same code through release-please.yml, so it cuts no dev
+    # prerelease. The next main push then advances the dev version from the new tag.
+    if: "${{ github.event_name != 'push' || !startsWith(github.event.head_commit.message, 'chore: release ') }}"
     runs-on: ubuntu-latest
     outputs:
       version: ${{ steps.ver.outputs.version }}

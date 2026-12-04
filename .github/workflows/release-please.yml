@@ -1,0 +1,81 @@
+name: release-please
+
+# Stable releases come from release-please (Conventional Commits: fix -> patch, feat -> minor,
+# breaking change -> major). release-please keeps a release PR open on main that updates
+# CHANGELOG.md and .release-please-manifest.json; the owner merges it to release. That merge's
+# push creates the tag (vX.Y.Z) and the GitHub Release with the changelog as its notes, then the
+# `publish` job calls release.yml, which builds, verifies and publishes the server image and the
+# agent binaries exactly as a tag push does (stable channel, ADR-0048). A tag or release created
+# with GITHUB_TOKEN triggers no workflow, which is why release.yml is called explicitly.
+# The agent and server versions come from the tag at build time (ADR-0015), not from the
+# package manifests, so release-please bumps no version file.
+# The dev channel (release-dev.yml) is unchanged and skips the release PR's merge commit.
+#
+# The release PR is never merged automatically: a merge by GITHUB_TOKEN would not trigger this
+# workflow. release-please runs with GITHUB_TOKEN, so the release PR starts no workflows. The CI
+# run this workflow starts on the PR branch is an early signal only: GitHub does not count a
+# workflow_dispatch run for the PR's checks. To release, the owner closes and reopens the release
+# PR (a human event, so the pull_request workflows run and their checks count), waits for them to
+# pass and squash-merges it. If release-please updates the PR afterwards, the owner closes and
+# reopens it again.
+on:
+  push:
+    branches: [main]
+
+permissions: {}
+
+jobs:
+  release-please:
+    name: release-please
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    concurrency:
+      group: ${{ github.workflow }}-release-please
+      cancel-in-progress: false
+    permissions:
+      contents: write # release commits, tags and GitHub releases
+      pull-requests: write # the release PR
+      issues: write # release PR labels ("autorelease: pending" / "tagged"), as release-please-action documents
+      actions: write # start CI on the release PR
+    outputs:
+      release_created: ${{ steps.rp.outputs.release_created }}
+      tag_name: ${{ steps.rp.outputs.tag_name }}
+    steps:
+      - name: release-please
+        id: rp
+        uses: googleapis/release-please-action@45996ed1f6d02564a971a2fa1b5860e934307cf7 # v5.0.0
+        with:
+          token: ${{ github.token }}
+          target-branch: main
+          config-file: release-please-config.json
+          manifest-file: .release-please-manifest.json
+      # A PR that GITHUB_TOKEN created or updated triggers no workflows, so start CI on its head
+      # branch as an early signal only. GitHub does not count this workflow_dispatch run for the
+      # PR's checks; those come from the run the owner's close and reopen of the PR starts.
+      - name: Start CI on the release PR
+        if: steps.rp.outputs.pr != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          PR_JSON: ${{ steps.rp.outputs.pr }}
+        run: |
+          branch="$(jq -r '.headBranchName' <<<"$PR_JSON")"
+          if [ -z "$branch" ] || [ "$branch" = "null" ]; then
+            echo "::error::release-please reported a PR without a head branch"
+            exit 1
+          fi
+          gh workflow run ci.yml --ref "$branch"
+
+  publish:
+    name: publish
+    needs: release-please
+    if: needs.release-please.outputs.release_created == 'true'
+    # A called workflow cannot exceed these permissions; release.yml and
+    # _release-artifacts.yml need exactly these two.
+    permissions:
+      contents: write # upload assets to the GitHub Release
+      packages: write # push the server image to GHCR
+    uses: ./.github/workflows/release.yml
+    with:
+      tag: ${{ needs.release-please.outputs.tag_name }}
+    secrets: inherit
