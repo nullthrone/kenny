@@ -37,6 +37,12 @@ getrandom = { version = "0.4", features = ["sys_rng"] }
 # unaudited and deliberately not used). `prebuilt-nasm` keeps the Windows MSVC build free
 # of a NASM install. NOT windows-gated, like ed25519-dalek above.
 aws-lc-rs = { version = "1.19", features = ["prebuilt-nasm"] }
+# TLS for the agent's WSS tunnel uses rustls' aws-lc-rs provider, which offers the hybrid
+# post-quantum key exchange X25519MLKEM768 first (harvest-now-decrypt-later protection for
+# everything on the tunnel). ureq (enrollment, self-update download) pins rustls' ring
+# provider itself, so both features are on and `main` installs aws-lc-rs as the process
+# default (`tunnel::install_crypto_provider`); tokio-tungstenite uses that default.
+rustls = { version = "0.23.27", default-features = false, features = ["aws_lc_rs", "prefer-post-quantum", "std", "tls12"] }
 # Synchronous HTTP client, reused for the one-time enrollment POST (ADR-0022) and the
 # self-update download. Not windows-gated: enrollment runs on every platform's tunnel.
 ureq = { version = "2", default-features = false, features = ["tls", "json"] }

@@ -165,6 +165,17 @@ fn spawn_coexist_poller(mut shutdown: tokio::sync::watch::Receiver<bool>) {
     });
 }
 
+/// Install rustls' aws-lc-rs provider as the process default, once, before any TLS.
+///
+/// tokio-tungstenite builds its `ClientConfig` from the process default. With aws-lc-rs
+/// the client offers the hybrid post-quantum group X25519MLKEM768 first (then X25519), so
+/// a TLS terminator that supports it (Caddy >= 2.10, Traefik >= 3.5, OpenSSL >= 3.5)
+/// negotiates a key exchange that a future quantum computer cannot break retroactively.
+/// Idempotent: a second call (or an already installed provider) is ignored.
+pub fn install_crypto_provider() {
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+}
+
 /// One full session: connect, register, serve until the socket drops or shutdown.
 async fn serve_once(
     config: &Config,
@@ -1292,6 +1303,28 @@ mod tests {
         let _ = std::fs::remove_file(keys::server_pq_pin_path());
         std::env::remove_var(crate::keys::KEY_FILE_ENV);
         let _ = std::fs::remove_file(&key_path);
+    }
+
+    /// The tunnel's TLS client offers the hybrid post-quantum key exchange first.
+    #[test]
+    fn tls_client_prefers_x25519mlkem768() {
+        install_crypto_provider();
+        let provider = rustls::crypto::CryptoProvider::get_default()
+            .expect("a process-default provider is installed");
+        let names: Vec<_> = provider.kx_groups.iter().map(|g| g.name()).collect();
+        assert_eq!(
+            names.first(),
+            Some(&rustls::NamedGroup::X25519MLKEM768),
+            "{names:?}"
+        );
+        assert!(
+            names.contains(&rustls::NamedGroup::X25519),
+            "classical fallback stays"
+        );
+        // The config tokio-tungstenite builds comes from that default and must not panic.
+        let _ = rustls::ClientConfig::builder()
+            .with_root_certificates(rustls::RootCertStore::empty())
+            .with_no_client_auth();
     }
 
     /// REGRESSION: `run_until` must record the configured server host into the
