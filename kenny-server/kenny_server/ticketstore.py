@@ -727,34 +727,35 @@ class TicketStore:
         # defaults, spelled out because this is an INSERT...SELECT enumerating
         # every column rather than a bare INSERT that would fall back to the
         # schema's own DEFAULTs.
-        await self._conn.execute(
-            f"INSERT INTO tickets ({_TICKET_COLUMNS}) "
-            "SELECT ?, COALESCE(MAX(number), 0) + 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, "
-            # The trailing ? is last_human_at, seeded to created_at. Not left
-            # empty: '' sorts before every ISO stamp, so an untouched ticket
-            # would read as infinitely idle and be dropped by the first abandon
-            # sweep it met. Seeding it to creation says the true thing -- the
-            # clock on "has anyone worked on this" starts when the ticket does.
-            "NULL, ?, ?, NULL, '', NULL, '', NULL, NULL, ?, '', ? FROM tickets",
-            (
-                ticket_id,
-                title,
-                state,
-                origin,
-                priority,
-                category,
-                requester_user_id,
-                agent_id,
-                role_snapshot,
-                profile_snapshot,
-                summary,
-                stamp,
-                stamp,
-                dedup_key,
-                stamp,
-            ),
-        )
-        await self._conn.commit()
+        async with write_lock():
+            await self._conn.execute(
+                f"INSERT INTO tickets ({_TICKET_COLUMNS}) "
+                "SELECT ?, COALESCE(MAX(number), 0) + 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, "
+                # The trailing ? is last_human_at, seeded to created_at. Not left
+                # empty: '' sorts before every ISO stamp, so an untouched ticket
+                # would read as infinitely idle and be dropped by the first abandon
+                # sweep it met. Seeding it to creation says the true thing -- the
+                # clock on "has anyone worked on this" starts when the ticket does.
+                "NULL, ?, ?, NULL, '', NULL, '', NULL, NULL, ?, '', ? FROM tickets",
+                (
+                    ticket_id,
+                    title,
+                    state,
+                    origin,
+                    priority,
+                    category,
+                    requester_user_id,
+                    agent_id,
+                    role_snapshot,
+                    profile_snapshot,
+                    summary,
+                    stamp,
+                    stamp,
+                    dedup_key,
+                    stamp,
+                ),
+            )
+            await self._conn.commit()
         ticket = await self.get(ticket_id)
         if ticket is None:  # pragma: no cover - insert just succeeded
             raise RuntimeError(f"ticket {ticket_id} vanished after insert")
@@ -934,10 +935,11 @@ class TicketStore:
                 sets.append(f"{column} = ?")
                 params.append(value)
         params.append(ticket_id)
-        await self._conn.execute(
-            f"UPDATE tickets SET {', '.join(sets)} WHERE id = ?", params
-        )
-        await self._conn.commit()
+        async with write_lock():
+            await self._conn.execute(
+                f"UPDATE tickets SET {', '.join(sets)} WHERE id = ?", params
+            )
+            await self._conn.commit()
         return await self.get(ticket_id)
 
     async def set_state(
@@ -1138,23 +1140,24 @@ class TicketStore:
             turns=current.turns if turns is None else turns,
             updated_at=_stamp(now),
         )
-        await self._conn.execute(
-            "INSERT INTO ticket_runs "
-            "(ticket_id, messages, staged_results, queue, turns, updated_at) "
-            "VALUES (?, ?, ?, ?, ?, ?) "
-            "ON CONFLICT(ticket_id) DO UPDATE SET "
-            "messages=excluded.messages, staged_results=excluded.staged_results, "
-            "queue=excluded.queue, turns=excluded.turns, updated_at=excluded.updated_at",
-            (
-                ticket_id,
-                json.dumps(merged.messages, default=str),
-                json.dumps(merged.staged_results, default=str),
-                json.dumps(merged.queue, default=str),
-                merged.turns,
-                merged.updated_at,
-            ),
-        )
-        await self._conn.commit()
+        async with write_lock():
+            await self._conn.execute(
+                "INSERT INTO ticket_runs "
+                "(ticket_id, messages, staged_results, queue, turns, updated_at) "
+                "VALUES (?, ?, ?, ?, ?, ?) "
+                "ON CONFLICT(ticket_id) DO UPDATE SET "
+                "messages=excluded.messages, staged_results=excluded.staged_results, "
+                "queue=excluded.queue, turns=excluded.turns, updated_at=excluded.updated_at",
+                (
+                    ticket_id,
+                    json.dumps(merged.messages, default=str),
+                    json.dumps(merged.staged_results, default=str),
+                    json.dumps(merged.queue, default=str),
+                    merged.turns,
+                    merged.updated_at,
+                ),
+            )
+            await self._conn.commit()
         return merged
 
     # -- events ------------------------------------------------------------
@@ -1297,25 +1300,26 @@ class TicketStore:
         """
 
         approval_id = id or uuid.uuid4().hex
-        await self._conn.execute(
-            f"INSERT INTO ticket_approvals ({_APPROVAL_COLUMNS}) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, NULL, NULL, NULL, ?, ?)",
-            (
-                approval_id,
-                ticket_id,
-                tool_use_id,
-                tool,
-                tool_class,
-                json.dumps(args, default=str),
-                agent_id,
-                kind,
-                _stamp(now),
-                None if expires_at is None else _stamp(expires_at),
-                discord_channel_id,
-                discord_message_id,
-            ),
-        )
-        await self._conn.commit()
+        async with write_lock():
+            await self._conn.execute(
+                f"INSERT INTO ticket_approvals ({_APPROVAL_COLUMNS}) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, NULL, NULL, NULL, ?, ?)",
+                (
+                    approval_id,
+                    ticket_id,
+                    tool_use_id,
+                    tool,
+                    tool_class,
+                    json.dumps(args, default=str),
+                    agent_id,
+                    kind,
+                    _stamp(now),
+                    None if expires_at is None else _stamp(expires_at),
+                    discord_channel_id,
+                    discord_message_id,
+                ),
+            )
+            await self._conn.commit()
         approval = await self.get_approval(approval_id)
         if approval is None:  # pragma: no cover - insert just succeeded
             raise RuntimeError(f"approval {approval_id} vanished after insert")
@@ -1382,12 +1386,13 @@ class TicketStore:
         land; returns None when nothing was pending.
         """
 
-        cur = await self._conn.execute(
-            "UPDATE ticket_approvals SET status = ?, decided_at = ?, decided_by = ?, "
-            "decided_via = ? WHERE id = ? AND status = 'pending'",
-            (status, _stamp(now), decided_by, decided_via, approval_id),
-        )
-        await self._conn.commit()
+        async with write_lock():
+            cur = await self._conn.execute(
+                "UPDATE ticket_approvals SET status = ?, decided_at = ?, decided_by = ?, "
+                "decided_via = ? WHERE id = ? AND status = 'pending'",
+                (status, _stamp(now), decided_by, decided_via, approval_id),
+            )
+            await self._conn.commit()
         if (cur.rowcount or 0) == 0:
             return None
         return await self.get_approval(approval_id)
@@ -1410,12 +1415,13 @@ class TicketStore:
     ) -> bool:
         """Record where the gate was posted. Returns True if the row existed."""
 
-        cur = await self._conn.execute(
-            "UPDATE ticket_approvals SET discord_channel_id = ?, discord_message_id = ? "
-            "WHERE id = ?",
-            (channel_id, message_id, approval_id),
-        )
-        await self._conn.commit()
+        async with write_lock():
+            cur = await self._conn.execute(
+                "UPDATE ticket_approvals SET discord_channel_id = ?, discord_message_id = ? "
+                "WHERE id = ?",
+                (channel_id, message_id, approval_id),
+            )
+            await self._conn.commit()
         return (cur.rowcount or 0) > 0
 
     # -- channels ----------------------------------------------------------
@@ -1432,15 +1438,16 @@ class TicketStore:
     ) -> TicketChannel:
         """Bind (or rebind) a ticket to its conversation thread."""
 
-        await self._conn.execute(
-            f"INSERT INTO ticket_channels ({_CHANNEL_COLUMNS}) "
-            "VALUES (?, ?, ?, ?, ?, ?, NULL) "
-            "ON CONFLICT(ticket_id) DO UPDATE SET "
-            "guild_id=excluded.guild_id, channel_id=excluded.channel_id, "
-            "thread_id=excluded.thread_id, private=excluded.private",
-            (ticket_id, guild_id, channel_id, thread_id, 1 if private else 0, _stamp(now)),
-        )
-        await self._conn.commit()
+        async with write_lock():
+            await self._conn.execute(
+                f"INSERT INTO ticket_channels ({_CHANNEL_COLUMNS}) "
+                "VALUES (?, ?, ?, ?, ?, ?, NULL) "
+                "ON CONFLICT(ticket_id) DO UPDATE SET "
+                "guild_id=excluded.guild_id, channel_id=excluded.channel_id, "
+                "thread_id=excluded.thread_id, private=excluded.private",
+                (ticket_id, guild_id, channel_id, thread_id, 1 if private else 0, _stamp(now)),
+            )
+            await self._conn.commit()
         channel = await self.get_channel(ticket_id)
         if channel is None:  # pragma: no cover - upsert just succeeded
             raise RuntimeError(f"channel binding for {ticket_id} vanished after insert")
@@ -1471,11 +1478,12 @@ class TicketStore:
     ) -> bool:
         """Stamp ``archived_at`` on a binding. Returns True if it existed."""
 
-        cur = await self._conn.execute(
-            "UPDATE ticket_channels SET archived_at = ? WHERE ticket_id = ?",
-            (_stamp(now), ticket_id),
-        )
-        await self._conn.commit()
+        async with write_lock():
+            cur = await self._conn.execute(
+                "UPDATE ticket_channels SET archived_at = ? WHERE ticket_id = ?",
+                (_stamp(now), ticket_id),
+            )
+            await self._conn.commit()
         return (cur.rowcount or 0) > 0
 
     # -- retention ---------------------------------------------------------
@@ -1504,23 +1512,24 @@ class TicketStore:
             datetime.fromisoformat(created) + timedelta(seconds=max(0, ttl_secs))
         )
         request_id = uuid.uuid4().hex
-        await self._conn.execute(
-            f"INSERT INTO discord_pending_requests ({_PENDING_COLUMNS}) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)",
-            (
-                request_id,
-                discord_user_id,
-                user_id,
-                guild_id,
-                channel_id,
-                message_id,
-                content,
-                json.dumps(list(candidates)),
-                created,
-                expires,
-            ),
-        )
-        await self._conn.commit()
+        async with write_lock():
+            await self._conn.execute(
+                f"INSERT INTO discord_pending_requests ({_PENDING_COLUMNS}) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)",
+                (
+                    request_id,
+                    discord_user_id,
+                    user_id,
+                    guild_id,
+                    channel_id,
+                    message_id,
+                    content,
+                    json.dumps(list(candidates)),
+                    created,
+                    expires,
+                ),
+            )
+            await self._conn.commit()
         pending = await self.get_pending_request(request_id)
         if pending is None:  # pragma: no cover - insert just succeeded
             raise RuntimeError(f"pending request {request_id} vanished after insert")
@@ -1547,15 +1556,16 @@ class TicketStore:
         """
 
         stamp = _stamp(now)
-        cur = await self._conn.execute(
-            "UPDATE discord_pending_requests SET consumed_at = ? "
-            "WHERE id = ? AND consumed_at IS NULL AND expires_at > ?",
-            (stamp, request_id, stamp),
-        )
-        if (cur.rowcount or 0) == 0:
-            await self._conn.rollback()
-            return None
-        await self._conn.commit()
+        async with write_lock():
+            cur = await self._conn.execute(
+                "UPDATE discord_pending_requests SET consumed_at = ? "
+                "WHERE id = ? AND consumed_at IS NULL AND expires_at > ?",
+                (stamp, request_id, stamp),
+            )
+            if (cur.rowcount or 0) == 0:
+                await self._conn.rollback()
+                return None
+            await self._conn.commit()
         return await self.get_pending_request(request_id)
 
     async def prune(
