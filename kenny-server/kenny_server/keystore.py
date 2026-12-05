@@ -579,6 +579,8 @@ class KeyStore:
 
         return self._server_pq_private_key.public_key().public_bytes_raw()
 
+    # POSSIBLY DEAD: no production caller — tunnel.py encodes the challenge's
+    # `server_pq_public_key` inline from `server_pq_public_key_raw`; only tests call this.
     def server_pq_public_key_b64(self) -> str:
         """Return the server's ML-DSA-65 public key as standard base64."""
 
